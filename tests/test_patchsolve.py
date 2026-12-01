@@ -235,6 +235,14 @@ def test_block_solve_equals_a_dense_solve():
         patchsolve.block_solve(csr_matrix(A), b, bounds)
 
 
+def test_an_unstable_solution_is_refused():
+    G, C = np.ones(8), np.zeros(8)
+    patchsolve.check_solution(G, C, R0)
+    for bad in ((np.r_[G[:-1], np.inf], C), (np.r_[G[:-1], 5.0], C), (G, np.r_[C[:-1], 1e16])):
+        with pytest.raises(RuntimeError, match="numerically unstable"):
+            patchsolve.check_solution(*bad, R0)
+
+
 def test_compose_gives_the_solved_map_on_the_flat_fielded_values(tmp_path):
     """The solved maps (on u, after the patchgrid shape) composed into one shape on the flat-fielded raw plus a tile
     gain and offset give the same common-scale values at the patch centres."""

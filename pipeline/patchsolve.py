@@ -460,6 +460,18 @@ def solve_patches(n_nodes, P, bounds, rel, smooth_w, lam_level, lam_shape, R):
     return G, O - R + R * G
 
 
+def check_solution(G, C, R, max_log_gain=1.0):
+    """Raise when the solve came out non-finite or far off any plausible map (a gain off by more than e^1, or a
+    change at R larger than R): with pulls towards no change that are too weak the overall level of a long run is
+    left to rounding (35h, prior and shape_prior 1e-4: mismatches of 1e16)."""
+    lg = np.log(np.where(G > 0, G, np.nan))
+    if not (np.isfinite(lg).all() and np.isfinite(C).all()) or np.abs(lg).max() > max_log_gain \
+            or np.abs(C).max() > abs(R):
+        raise RuntimeError("patchsolve: the solve is numerically unstable (gains or offsets non-finite or far off): "
+                           "patchsolve.prior and shape_prior are too small for a run this long (35h: 1e-3 works, "
+                           "1e-4 does not)")
+
+
 def mismatch(rel, G, C, R):
     """Common-scale mismatch of every relation at its centre, c_a - c_b (raw units)."""
     a, b, gain, off, m = rel["a"], rel["b"], rel["gain"], rel["offset"], rel["centre"]
@@ -546,6 +558,7 @@ def solve(cfg):
     G, C = solve_patches(n, P, bounds, rel, float(s["smooth"]) * w_ref, float(s["prior"]) * wz,
                          float(s["shape_prior"]) * wz, R)
     t_solve = time.monotonic() - t1
+    check_solution(G, C, R)
     before = mismatch(rel, np.ones(n), np.zeros(n), R)
     after = mismatch(rel, G, C, R)
     closure = {k: {"before": round(float(robust_sd(before[rel["kind"] == i])), 2) if (rel["kind"] == i).any() else None,
