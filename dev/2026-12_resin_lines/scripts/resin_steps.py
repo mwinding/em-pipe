@@ -26,6 +26,10 @@ work/render/<volume stem>/ (tiles.csv: each tile slice's transform and window lo
    part (dU = D (hi - lo) / 255), as logs: log D = log dU - log (hi - lo). Writes window_vs_raw.json.
 4. Figures: steps.png (common and largest step at every plane boundary, resin and tissue, boundaries
    marked) and boxes.png (resin, tissue and window width over z for the boxes with the largest steps).
+5. Drift: per segment and box, the mean of its last --drift-planes planes minus its first (segment_drift.csv);
+   the step at each layout change against -(drift before + drift after) / 2, what a correction fixed per
+   segment leaves where the true shading drifts steadily (layout_steps_vs_drift.csv); maps.png: the steps at
+   the layout changes and the largest segment's drift, per box.
 """
 import argparse
 import json
@@ -154,6 +158,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--half", type=int, default=4, help="planes each side of a boundary")
     p.add_argument("--window", type=int, default=9, help="running mean over planes, for the flicker split")
+    p.add_argument("--drift-planes", type=int, default=50, help="planes at each end of a segment, for its drift")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -331,7 +336,73 @@ def main(argv=None):
     axes[-1, 0].set_xlabel("z (slice); grey lines: seams, segment and file changes")
     fig.savefig(out / "boxes.png", dpi=110)
     plt.close(fig)
-    print(f"wrote {out}/steps_all.csv, boundaries.csv, box_planes.csv, window_vs_raw.json, steps.png, boxes.png")
+
+    # 5. drift within each segment, and the steps at layout changes against it: a correction fixed per segment
+    # (flat-field, patch shapes) that is right on the segment's average leaves -d/2 at its start and +d/2 at its
+    # end where the true shading drifts by d, so the step from segment a to b would be -(d_a + d_b) / 2.
+    nz = int(slices["z"].max()) + 1
+    seg_z = slices.groupby("z")["segment"].first()
+    seg_of_plane = seg_z.reindex(np.minimum(np.arange(planes) * f + f // 2, nz - 1)).to_numpy()
+    drows, drift = [], {}
+    for s in np.unique(seg_of_plane[np.isfinite(seg_of_plane)]):
+        idx = np.flatnonzero(seg_of_plane == s)[1:-1]             # planes holding a neighbour segment left out
+        h = min(args.drift_planes, len(idx) // 3)
+        if h < 2:
+            continue
+        for k, M in (("resin", R), ("tissue", T)):
+            a, b = M[idx[:h]], M[idx[-h:]]
+            okd = (np.isfinite(a).sum(axis=0) >= h // 2) & (np.isfinite(b).sum(axis=0) >= h // 2)
+            with np.errstate(all="ignore"):
+                d = np.where(okd, np.nanmean(b, axis=0) - np.nanmean(a, axis=0), np.nan)
+            drift[(int(s), k)] = d
+            drows += [{"segment": int(s), "series": k, "box": bx_, "y": centres[j][0], "x": centres[j][1],
+                       "drift": round(float(d[j]), 2), "z_first": int(idx[0] * f), "z_last": int(idx[-1] * f + f - 1)}
+                      for j, bx_ in enumerate(boxes) if np.isfinite(d[j])]
+    pd.DataFrame(drows).to_csv(out / "segment_drift.csv", index=False)
+    pb = pd.DataFrame(per_box)
+    saw = []
+    changes = [z for z, kind in sorted(bnd.items()) if "segment" in kind]
+    for z in changes:
+        s0, s1 = int(seg_z.get(z - 1)), int(seg_z.get(z))
+        for k in ("resin", "tissue"):
+            st_ = pb[pb["z"] == z].set_index("box")[f"{k}_step"].reindex(boxes).to_numpy(float)
+            pred = -(drift.get((s0, k), np.full(len(boxes), np.nan)) + drift.get((s1, k), np.full(len(boxes), np.nan))) / 2
+            okp = np.isfinite(st_) & np.isfinite(pred)
+            saw.append({"z": z, "segments": f"{s0}->{s1}", "series": k, "boxes": int(okp.sum()),
+                        "step_median_abs": round(float(np.median(np.abs(st_[okp]))), 2) if okp.any() else np.nan,
+                        "corr_step_with_drift_prediction": round(float(np.corrcoef(st_[okp], pred[okp])[0, 1]), 3)
+                        if okp.sum() > 3 else np.nan,
+                        "slope": round(float(np.polyfit(pred[okp], st_[okp], 1)[0]), 3) if okp.sum() > 3 else np.nan,
+                        "step_minus_prediction_median_abs": round(float(np.median(np.abs(st_[okp] - pred[okp]))), 2)
+                        if okp.any() else np.nan})
+    saw = pd.DataFrame(saw)
+    saw.to_csv(out / "layout_steps_vs_drift.csv", index=False)
+    print(saw.to_string(index=False))
+
+    def grid_map(vals):
+        m = np.full((grid, grid), np.nan)
+        for j, bx_ in enumerate(boxes):
+            gy_, gx_ = (int(v) for v in bx_.split("-"))
+            m[gy_, gx_] = vals[j]
+        return m
+    rows_ = [(f"step at z {z}", {k: pb[pb["z"] == z].set_index("box")[f"{k}_step"].reindex(boxes).to_numpy(float)
+                                 for k in ("resin", "tissue")}) for z in changes]
+    big = max(drift, key=lambda key: np.isfinite(drift[key]).sum())[0] if drift else None
+    if big is not None:
+        rows_.append((f"drift over segment {big}", {k: drift[(big, k)] for k in ("resin", "tissue")}))
+    fig, axes = plt.subplots(len(rows_), 2, figsize=(7.5, 3.2 * len(rows_) + 0.6), layout="constrained", squeeze=False)
+    for (title, vals), axr in zip(rows_, axes):
+        for ax, k in zip(axr, ("resin", "tissue")):
+            im = ax.imshow(grid_map(vals[k]), cmap="RdBu_r", vmin=-20, vmax=20, interpolation="nearest")
+            ax.set_title(f"{k}: {title}", fontsize=9, loc="left")
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.colorbar(im, ax=axes, shrink=0.4, label="greys (after minus before)")
+    fig.suptitle(f"Per box ({grid} x {grid} grid of the stored volume, x across, y down)", fontsize=10)
+    fig.savefig(out / "maps.png", dpi=110)
+    plt.close(fig)
+    print(f"wrote {out}/steps_all.csv, boundaries.csv, boundary_boxes.csv, box_planes.csv, window_vs_raw.json, "
+          f"segment_drift.csv, layout_steps_vs_drift.csv, steps.png, boxes.png, maps.png")
 
 
 if __name__ == "__main__":
