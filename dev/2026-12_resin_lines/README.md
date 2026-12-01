@@ -11,6 +11,7 @@ volume.
 | `scripts/tool.sbatch` | one em-pipe Python script as a Slurm job (for tools without an sbatch of their own) |
 | `scripts/resin_steps.py` | from a `tools/zflicker.py --grey-range resin:... --grey-range tissue:...` run: each box's tile (from the render plan), steps at every plane boundary and at seams, layout changes and day-file changes, the window-or-raw split of the resin-minus-tissue difference, drift within segments and within tiles, maps |
 | `scripts/raw_resin_contrast.py` | the bright end of each raw tile against its tissue, from the preview statistics |
+| `scripts/old_vs_final.py` | the same steps in an earlier render (the first delivery) against the final, on the same pixels; `test_old_vs_final.py` checks it on synthetic volumes |
 
 The tools used: `tools/zflicker.py --grey-range` (resin and tissue measured apart), `tools/ortho_views.py` with
 `scale` and `stretch` (views with plain resin stretched), `tools/view_link.py --contrast` (a link with a
@@ -69,3 +70,55 @@ lies at about 130-170; bright tissue such as gut lumen content counts as resin).
 - `raw_resin_contrast.py` (the raw bright end against the tissue median, in units of the tissue spread) changes
   by -18 to +26 % per tile over segment 2, with no common direction; tile content changes over the segment as
   well, so this measure does not settle the drift either way.
+
+## The first delivery against the final (35h)
+
+The first delivery of 35h (per-slice overlap balance, flat-field and patch shapes fixed per tile layout, tissue
+1-99 % display windows per tile and slice, not decurtained, no z-balance) read from its precomputed copy, against
+the final volume:
+
+```
+python dev/2026-12_resin_lines/scripts/old_vs_final.py align|measure --final <volume> --old gs://bucket/prefix \
+    --credentials <key> --boundary 3279 --boundary 12529 --boundary 15057 --boundary 17670 \
+    --drift 3279:12528 --out <qc>/resin_lines/old_vs_final
+```
+
+- **Correspondence:** the same canvas and slices. Both volumes have the same size at every scale; at all eight
+  places measured (64 slices either side of each boundary, as near as the end allows at 17670) the offset is
+  dz 0, dy 0, dx 0 (scale-0 correlation 0.99 at the matching slice, at most 0.35 at any other; no residual shift
+  in the four quadrants).
+- **Method:** resin and tissue pixels are taken from the final only (median over the 8 planes around the
+  boundary in 200-254 or 60-195, data in both) and the same pixels are read in both volumes; scale 3, 16 x 16
+  boxes, 4 planes either side, as above. With each volume's own grey ranges instead, the final's numbers are those
+  of the section above (8.9 / 8.7, 12.0 / 5.5, +2.3 / -0.5, +3.7 / -0.5).
+
+| Boundary | Resin median step, final / old | Resin median abs, final / old (largest) | Tissue median step, final / old | Tissue median abs, final / old (largest) | Per-box correlation, resin / tissue |
+|---|---|---|---|---|---|
+| 3279 (3x3 to 2x2) | +2.8 / +0.1 | 11.5 / 10.7 (28 / 33) | +3.8 / +10.7 | 10.3 / 14.0 (39 / 35) | 0.999 / 0.993 |
+| 12529 (layout) | -14.3 / -7.3 | 14.3 / 8.0 (45 / 40) | -6.5 / -1.7 | 8.2 / 7.9 (57 / 54) | 0.999 / 0.999 |
+| 15057 (restart) | +3.2 / +3.5 | 3.2 / 3.5 (20 / 19) | -0.2 / +2.0 | 1.6 / 2.4 (23 / 27) | 0.98 / 1.00 |
+| 17670 (restart, 3 planes after) | +4.0 / 0.0 | 4.0 / 0.6 (8 / 5) | +0.6 / -1.1 | 1.1 / 2.1 (11 / 13) | 0.96 / 0.99 |
+
+- **Layout changes:** the steps were in the first delivery, with the same pattern over the field (per-box
+  slopes old on final 1.02-1.08). What differs is a part shared by the whole plane: at 3279 the final's tissue
+  step is 7 greys smaller and its resin step 3 greys larger; at 12529 the final's step is 7 (resin) and 5
+  (tissue) greys more negative.
+- **Restarts:** at 15057 the resin step is the same in both (+3.2 / +3.5, per box within 0.9); the first delivery
+  also had +2.0 in tissue there, which the final no longer has. At 17670 the first delivery has no step
+  (resin 0.0, tissue -1.1); the final's +4.0 in resin is new.
+- **Drift over segment 2** (z 3279-12528, the first and last 50 planes, pixels from the final over each window):
+  resin final +14.6 (p10-p90 +2.5 to +23.2), first delivery -4.7 (-18.3 to +4.9); tissue final +12.8, first
+  delivery -4.3. Per box, first delivery minus final is -20.2 in resin (p10-p90 -21.5 to -18.4) and -16.9 in tissue
+  (-18.9 to -13.8), with correlations of 0.98 and 1.00 between the volumes: the differences between boxes are in
+  both; a brightening of about 20 greys shared by the field is in the final only. The tissue windows of the first
+  delivery hold its tissue level per slice by construction, so this does not show which of the two is true to the
+  raw data (not checked).
+- **Resin greys** (final / first delivery, on the final's resin pixels): at scale 3 the median is 215 / 229 (3279),
+  220 / 216 (12529), 221 / 231 (15057), 227 / 237 (17670); at 255 at most 1.4 % (15057, first delivery), elsewhere
+  under 0.1 %. At scale 0, in 512 x 512 px crops in the 4 boxes with the most resin (32 slices either side), the
+  first delivery's share at 255 is 0.1 % (3279), 1.1 % (12529), 15.3 % (15057) and 0.5 % (17670), against 0.0, 1.4,
+  2.5 and 0.0 % in the final; at or above 250: 2.3, 7.2, 37.1, 4.3 % against 0.1, 9.4, 13.6, 0.1 %. The first
+  delivery's resin was brighter than the final's at three of the four places but not white, and clipped only in
+  part near 15057: it did not hide the layout steps.
+- Views (`z<boundary>_{xz,yz}_*.png`: final and first delivery as stored and with greys 190-250 stretched, a tick
+  at the boundary) show the blocks at 3279 and 12529 in both, and more single-slice stripes in the first delivery.
