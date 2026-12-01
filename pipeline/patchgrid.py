@@ -211,17 +211,18 @@ def shape_of(g, c):
     return g / mg, (c - c.mean()) / mg
 
 
-def shape_corrected(bins, shapes, R):
+def shape_corrected(bins, shapes, R, key="segment"):
     """The bins as relations between shape-corrected values u = sg (v - R) + R + sc.
 
     bins: columns segment, a, b, gain, offset, centre, xa, ya, xb, yb (mean positions in the two
     tiles) and ha, wa, hb, wb (tile sizes); shapes {(segment, tile): (sg, sc)}, identity for
-    (segment, tile) not in it. Each side's shape is taken where its pixel pairs are (bilinear, as
-    render applies it). Returns a copy with gain, offset and centre (now in u_b) replaced.
+    (segment, tile) not in it (key "z": shapes per (z, tile), as patchsolve's). Each side's shape is
+    taken where its pixel pairs are (bilinear, as render applies it). Returns a copy with gain, offset
+    and centre (now in u_b) replaced.
     """
     out = bins.copy()
-    sga, sca = _shape_values(bins, shapes, "a")
-    sgb, scb = _shape_values(bins, shapes, "b")
+    sga, sca = _shape_values(bins, shapes, "a", key)
+    sgb, scb = _shape_values(bins, shapes, "b", key)
     gain, off, m = (bins[c].to_numpy(float) for c in ("gain", "offset", "centre"))
     # u_a = R + sca + sga (gain v_b + off - R), with v_b = R + (u_b - R - scb) / sgb
     g2 = sga * gain / sgb
@@ -231,10 +232,10 @@ def shape_corrected(bins, shapes, R):
     return out
 
 
-def _shape_values(bins, shapes, side):
+def _shape_values(bins, shapes, side, key="segment"):
     """(sg, sc) of side a or b's shape at each bin's mean position on that side."""
     sg, sc = np.ones(len(bins)), np.zeros(len(bins))
-    for (seg, tile), idx in (bins.groupby(["segment", side]).indices.items() if len(bins) else ()):
+    for (seg, tile), idx in (bins.groupby([key, side]).indices.items() if len(bins) else ()):
         shape = shapes.get((int(seg), tile))
         if shape is None:
             continue

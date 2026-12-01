@@ -1,0 +1,516 @@
+"""What the patch solve would change in a rendered volume, predicted from the preview thumbnails without rendering:
+brightness steps at block boundaries (layout changes and restarts) in resin and in tissue per box, the drift over a
+segment, seam steps and slice-to-slice flicker, for the final volume's levels and for patch-solve variants.
+
+    python dev/2026-12_patch_solve/scripts/predict.py --final CONFIG [--variant NAME=CONFIG ...] --out DIR
+        [--boundaries 828,3279,12529,13771,15378,15057,17670] [--half 32] [--drift 3279:12528]
+        [--drift-slices 400] [--drift-every 4] [--measured STEPS_DIR] [--grid 16]
+
+A slice as render would write it, at the thumbnails' scale (16 aligned px per pixel): every tile's preview
+thumbnail (uint8, autoscaled per tile slice; dithered within its grey levels as the zrelations step does) is
+flat-fielded and given its within-tile shape (the final: patchgrid's per segment; a variant: patchsolve's per
+slice), put through the tile slice's window (lo, hi) to greys 0-255 (rounded, clipped), and placed on the volume's
+canvas with the final render plan's transforms, each pixel from the tile whose edges are farthest (blend: cut),
+rotated as stored. Not modelled: decurtaining (stripes, not levels) and align's elastic fields.
+
+Boxes as tools/zflicker.py --scale 3 --grid 16 lays them on the stored volume; a box's value in a slice is the mean
+grey of its pixels in a range (resin 200-254, tissue 60-195) when at least a quarter of the box is in it. A step is
+the mean over the --half slices after a boundary minus the --half before, per box. Drift: per box the mean over the
+last --drift-slices of the segment minus the first (every --drift-every-th slice). Flicker: in the slices around
+every boundary, each box's value minus its running mean over 9 slices, split into the part shared by the slice
+(median over boxes) and the rest (tools/zflicker.py), and from the levels over the whole run (each tile's tissue
+median in its window, as zflicker.py --config). Seam steps: for every in-slice patch relation (intensity's
+inslice_relations, on each version's corrected values) the grey difference between the two tiles at its centre.
+
+Levels of a variant: intensity.compute_levels of its config, with the reference tissue's statistics (refstats)
+predicted instead of measured: the final's statistics (measured at full resolution on the final's scale) shifted by
+the change of the neuropil's median between the two scales and scaled by the change of its p5-p95 width, both
+measured on the thumbnails inside the reference mask (work/refmask) at the same sampled slices. Nothing is written
+to work/.
+
+With --measured (tools/../dev/2026-12_resin_lines resin_steps.py output of the final volume): the predicted steps
+of the final against the measured ones, box by box (validation of the prediction).
+
+Writes DIR/steps.csv (per boundary, version, range: median, median |step|, p95 and largest |step|, boxes),
+step_boxes.csv, drift.csv, flicker.csv, seams.csv, validation.csv, refstats_<variant>.csv, levels_<variant>.csv,
+predict.json and steps.png, maps.png.
+"""
+import argparse
+import copy
+import json
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+from pipeline import intensity, patchgrid, patchsolve, refmask, refstats, render, shading, transforms  # noqa: E402
+from pipeline.config import load_config  # noqa: E402
+from pipeline.preview import thumb_to_tile  # noqa: E402
+from pipeline.slices import load_slices  # noqa: E402
+from pipeline.stats import robust_sd  # noqa: E402
+from pipeline.zrelations import Thumbs, _seed, dithered  # noqa: E402
+from zflicker import residuals, summarise  # noqa: E402
+
+S = 16                       # aligned px per canvas px (the thumbnails' scale)
+RANGES = {"resin": (200, 254), "tissue": (60, 195)}
+MIN_FRAC = 0.25
+
+
+def rsd(a):
+    a = np.asarray(a, float)
+    a = a[np.isfinite(a)]
+    return float(robust_sd(a)) if a.size else float("nan")
+
+
+class Version:
+    """One set of corrections and levels: flat-field, within-tile shapes (per segment or per slice), lo/hi."""
+
+    def __init__(self, name, cfg, levels, per_slice):
+        self.name, self.cfg, self.per_slice = name, cfg, per_slice
+        self.fields = shading.load(cfg)
+        self.shapes, self.R = patchsolve.load(cfg) if per_slice else patchgrid.load(cfg)
+        self.lv = levels.set_index(["z", "tile"])[["lo", "hi"]]
+        self._cache = {}
+
+    def gain_offset(self, z, tile, seg, tile_shape, thumb_shape):
+        """(gain, offset) at thumbnail resolution: u = gain v + offset (flat-field and shape)."""
+        key = (z, tile) if self.per_slice else (seg, tile)
+        if not self.per_slice and (key, thumb_shape) in self._cache:
+            return self._cache[(key, thumb_shape)]
+        field = self.fields.get((seg, tile))
+        if self.R is not None:
+            g, o = patchgrid.tile_fields(self.shapes.get(key) or patchgrid.identity(1), self.R, field, tile_shape)
+        elif field is not None:
+            g, o = (1.0 / field).astype(np.float32), np.zeros(field.shape, np.float32)
+        else:
+            g, o = np.ones((1, 1), np.float32), np.zeros((1, 1), np.float32)
+        if g.shape != tuple(thumb_shape):
+            size = (thumb_shape[1], thumb_shape[0])
+            g = cv2.resize(g, size, interpolation=cv2.INTER_LINEAR)
+            o = cv2.resize(o, size, interpolation=cv2.INTER_LINEAR)
+        if not self.per_slice:
+            self._cache[(key, thumb_shape)] = (g, o)
+        return g, o
+
+
+class Canvas:
+    """The final volume's canvas at 1/S, its tile transforms and its box grid (zflicker --scale 3 --grid G)."""
+
+    def __init__(self, plan_dir, grid):
+        meta = json.loads((Path(plan_dir) / "render.json").read_text())
+        self.plan = pd.read_csv(Path(plan_dir) / "tiles.csv", dtype={"tile": str, "file": str})
+        self.by_z = {int(z): g.to_dict("records") for z, g in self.plan.groupby("z")}
+        self.origin = np.array(meta["origin_xy"], float)
+        W, H = meta["canvas_size_xy"]
+        self.W, self.H = int(W), int(H)
+        self.shape = (int(np.ceil(H / S)), int(np.ceil(W / S)))
+        self.rotated = meta["settings"].get("rotate_deg", 0) == 180
+        ny3, nx3 = (int(np.ceil(np.ceil(np.ceil(v / 2) / 2) / 2)) for v in (H, W))
+        by, bx = ny3 // grid, nx3 // grid
+        # box edges in canvas px of the stored (rotated) volume: scale-3 px x 8 / S
+        self.ys = [int(round(gy * by * 8 / S)) for gy in range(grid + 1)]
+        self.xs = [int(round(gx * bx * 8 / S)) for gx in range(grid + 1)]
+        self.grid = grid
+
+    def to_canvas(self, T, tile_shape, thumb_shape):
+        """2x3: thumbnail px -> canvas px (pixel centres)."""
+        A = transforms.compose(T, thumb_to_tile(thumb_shape, tile_shape))
+        M = A.copy()
+        M[:, 2] -= self.origin + (S - 1) / 2.0
+        return M / S
+
+    def boxes(self, grey):
+        """{range: (grid, grid) mean grey of the box's pixels in the range, NaN with too few}."""
+        out = {}
+        g = self.grid
+        for name, (lo, hi) in RANGES.items():
+            v = np.full((g, g), np.nan)
+            m = (grey >= lo) & (grey <= hi)
+            for i in range(g):
+                for j in range(g):
+                    sl = (slice(self.ys[i], self.ys[i + 1]), slice(self.xs[j], self.xs[j + 1]))
+                    mm = m[sl]
+                    n = int(mm.sum())
+                    if n and n >= MIN_FRAC * mm.size:
+                        v[i, j] = float(grey[sl][mm].mean())
+            out[name] = v
+        return out
+
+
+def slice_grey(z, canvas, thumbs, slices, ver):
+    """The slice's predicted greys on the canvas (float, NaN where no tile), stored orientation."""
+    best = np.full(canvas.shape, -np.inf, np.float32)
+    out = np.full(canvas.shape, np.nan, np.float32)
+    recs = slices.get(z, {})
+    for r in canvas.by_z.get(z, []):
+        t = r["tile"]
+        if not thumbs.has(z, t) or t not in recs:
+            continue
+        rec = recs[t]
+        lo, hi = ver.lv.loc[(z, t)] if (z, t) in ver.lv.index else (np.nan, np.nan)
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            continue
+        t8 = thumbs.raw8(z, t)
+        row = thumbs.rows.loc[(z, t)]
+        v = dithered(t8, float(row["p0_5"]), float(row["p99_5"]), _seed(z, t))
+        tile_shape = (int(rec["height"]), int(rec["width"]))
+        g, o = ver.gain_offset(z, t, int(rec["segment"]), tile_shape, t8.shape)
+        grey = np.clip(np.rint(255.0 * (g * v + o - lo) / (hi - lo)), 0, 255).astype(np.float32)
+        Tt = thumb_to_tile(t8.shape, tile_shape)
+        xt = Tt[0, 0] * np.arange(t8.shape[1]) + Tt[0, 2]
+        yt = Tt[1, 1] * np.arange(t8.shape[0]) + Tt[1, 2]
+        score = (np.minimum(yt + 0.5, tile_shape[0] - 0.5 - yt)[:, None]
+                 + np.minimum(xt + 0.5, tile_shape[1] - 0.5 - xt)[None, :]).astype(np.float32)
+        M = canvas.to_canvas(transforms.from_row(r), tile_shape, t8.shape)
+        size = (canvas.shape[1], canvas.shape[0])
+        wg = cv2.warpAffine(grey, M, size, flags=cv2.INTER_NEAREST, borderValue=0)
+        ws = cv2.warpAffine(score, M, size, flags=cv2.INTER_NEAREST, borderValue=0)
+        cov = cv2.warpAffine(np.ones(t8.shape, np.float32), M, size, flags=cv2.INTER_NEAREST, borderValue=0) > 0.5
+        better = cov & (ws > best)
+        best[better], out[better] = ws[better], wg[better]
+    return out[::-1, ::-1] if canvas.rotated else out
+
+
+def box_series(zs, canvas, thumbs, slices, ver):
+    """DataFrame (z, box, range, value) of the predicted box means of slices zs."""
+    rows = []
+    for z in zs:
+        b = canvas.boxes(slice_grey(z, canvas, thumbs, slices, ver))
+        for name, v in b.items():
+            for (i, j), val in np.ndenumerate(v):
+                if np.isfinite(val):
+                    rows.append((z, f"{i}-{j}", name, val))
+    return pd.DataFrame(rows, columns=["z", "box", "range", "value"])
+
+
+# ----- predicted reference statistics of a variant ---------------------------------------------------------------
+
+def proxy_refstats(cfg_f, ver_f, bal_f, ver_v, bal_v, thumbs, slices, st):
+    """The final's refstats moved to the variant's scale: per sampled slice the change of the neuropil's median
+    (and of all tissue's) between the two scales and the ratio of the neuropil's p5-p95 widths, from the
+    thumbnails inside the reference cells."""
+    cells = refmask.Cells(cfg_f)
+    erode = int(refstats.settings_of(cfg_f)["erode_cells"])
+    go_f = {(int(z), t): (g, o) for z, t, g, o in zip(bal_f["z"], bal_f["tile"], bal_f["g"], bal_f["o"])}
+    go_v = {(int(z), t): (g, o) for z, t, g, o in zip(bal_v["z"], bal_v["tile"], bal_v["g"], bal_v["o"])}
+    rq = [c for c in st.columns if c.startswith("rq_")]
+    tq = [c for c in st.columns if c.startswith("tq_")]
+    out = []
+    for r in st.to_dict("records"):
+        z = int(r["z"])
+        ref = {"f": [], "v": []}
+        tis = {"f": [], "v": []}
+        for t, rec in slices.get(z, {}).items():
+            code = cells.get(z, t)
+            if code is None or not thumbs.has(z, t):
+                continue
+            t8 = thumbs.raw8(z, t)
+            row = thumbs.rows.loc[(z, t)]
+            v = dithered(t8, float(row["p0_5"]), float(row["p99_5"]), _seed(z, t))
+            tile_shape = (int(rec["height"]), int(rec["width"]))
+            sel = refstats.cell_selection(code, t8.shape, tile_shape, cells.cell_px, erode)
+            px = refstats._on_grid(sel, cells.cell_px, t8.shape, t8.shape) > 0
+            tp = refstats._on_grid(code > refmask.CELL_BACKGROUND, cells.cell_px, t8.shape, t8.shape) > 0
+            for k, ver, go in (("f", ver_f, go_f), ("v", ver_v, go_v)):
+                g, o = ver.gain_offset(z, t, int(rec["segment"]), tile_shape, t8.shape)
+                gg, oo = go.get((z, t), (np.nan, np.nan))
+                gg, oo = (1.0, 0.0) if not np.isfinite(gg) else (gg, oo)
+                c = gg * (g * v + o) + oo
+                ref[k].append(c[px])
+                tis[k].append(c[tp])
+        new = dict(r)
+        if all(len(x) and sum(map(len, x)) for x in ref.values()):
+            a, b = np.concatenate(ref["f"]), np.concatenate(ref["v"])
+            dm = float(np.median(b) - np.median(a))
+            wa, wb = np.subtract(*np.percentile(a, [95, 5])), np.subtract(*np.percentile(b, [95, 5]))
+            ratio = float(wb / wa) if wa > 0 else 1.0
+            new["median"] = r["median"] + dm
+            for c in rq:
+                new[c] = new["median"] + (r[c] - r["median"]) * ratio
+            new["lc32"] = r["lc32"] * ratio
+            new["proxy_shift"], new["proxy_ratio"] = dm, ratio
+        if tq and all(len(x) and sum(map(len, x)) for x in tis.values()):
+            a, b = np.concatenate(tis["f"]), np.concatenate(tis["v"])
+            dt = float(np.median(b) - np.median(a))
+            ratio_t = float(np.subtract(*np.percentile(b, [95, 5])) / max(np.subtract(*np.percentile(a, [95, 5])), 1e-6))
+            mid = r.get("tq_50", np.nan)
+            for c in tq:
+                new[c] = mid + dt + (r[c] - mid) * ratio_t
+        out.append(new)
+    return pd.DataFrame(out).drop(columns=["digest"], errors="ignore")
+
+
+def variant_levels(cfg_v, proxy):
+    """intensity.compute_levels of the variant with the predicted statistics (nothing read from or written to
+    work/refstats); returns (levels, reference QC dict)."""
+    cfg = copy.deepcopy(cfg_v)
+    cfg["intensity"].setdefault("reference", {})["allow_stale_refstats"] = True
+    original = intensity.load_refstats
+    intensity.load_refstats = lambda c: proxy.copy()
+    try:
+        df = intensity.compute_levels(cfg)
+        qc = intensity.reference_qc(cfg, df)[0] if cfg["intensity"]["window"] == "reference" else {}
+    finally:
+        intensity.load_refstats = original
+    return df[["z", "tile", "lo", "hi"]], qc
+
+
+# ----- measures --------------------------------------------------------------------------------------------------
+
+def steps_at(series, z, half, zs_all):
+    """Per (range, box): mean over the half selected slices from z minus the half before (NaN with fewer than half/2
+    values on a side)."""
+    before = [q for q in zs_all if q < z][-half:]
+    after = [q for q in zs_all if q >= z][:half]
+    s = series[series["z"].isin(before + after)].copy()
+    s["side"] = np.where(s["z"] >= z, "after", "before")
+    m = s.groupby(["range", "box", "side"])["value"].agg(["mean", "count"]).unstack("side")
+    ok = (m[("count", "before")] >= half / 2) & (m[("count", "after")] >= half / 2)
+    st = (m[("mean", "after")] - m[("mean", "before")])[ok]
+    return st.rename("step").reset_index()
+
+
+def seam_steps(rel, lv):
+    w = lv.set_index(["z", "tile"])[["lo", "hi"]]
+    a = w.reindex(pd.MultiIndex.from_arrays([rel["z"], rel["a"]])).to_numpy()
+    b = w.reindex(pd.MultiIndex.from_arrays([rel["z"], rel["b"]])).to_numpy()
+    m = rel["centre"].to_numpy(float)
+    ga = (rel["gain"].to_numpy(float) * m + rel["offset"].to_numpy(float) - a[:, 0]) * 255.0 / (a[:, 1] - a[:, 0])
+    gb = (m - b[:, 0]) * 255.0 / (b[:, 1] - b[:, 0])
+    s = pd.DataFrame({"z": rel["z"].to_numpy(), "a": rel["a"].to_numpy(), "b": rel["b"].to_numpy(), "step": ga - gb})
+    return s.dropna().groupby(["z", "a", "b"], as_index=False)["step"].median()
+
+
+def levels_flicker(stats, lv, window=9):
+    d = stats.merge(lv, on=["z", "tile"], how="inner")
+    d["value"] = (d["t_p50"] - d["lo"]) * 255.0 / (d["hi"] - d["lo"])
+    r, common = residuals(d.rename(columns={"tile": "box"})[["z", "box", "value"]], window)
+    return summarise(r, common)
+
+
+def summary_row(v):
+    v = np.asarray(v, float)
+    v = v[np.isfinite(v)]
+    if not v.size:
+        return {"boxes": 0}
+    a = np.abs(v)
+    return {"boxes": int(v.size), "median": round(float(np.median(v)), 2), "median_abs": round(float(np.median(a)), 2),
+            "p95_abs": round(float(np.percentile(a, 95)), 2), "max_abs": round(float(a.max()), 2)}
+
+
+def draw(steps, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    bounds = sorted(steps["z"].unique())
+    vers = list(dict.fromkeys(steps["version"]))
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), layout="constrained", sharey=True)
+    w = 0.8 / max(len(vers), 1)
+    for ax, rng in zip(axes, RANGES):
+        for k, v in enumerate(vers):
+            s = steps[(steps["version"] == v) & (steps["range"] == rng)].set_index("z").reindex(bounds)
+            ax.bar(np.arange(len(bounds)) + k * w, s["median_abs"], w, label=v)
+            ax.plot(np.arange(len(bounds)) + k * w, s["p95_abs"], "_", color="black", ms=8)
+        ax.set_xticks(np.arange(len(bounds)) + w * (len(vers) - 1) / 2, [str(b) for b in bounds])
+        ax.set_title(f"{rng}: median |step| over boxes (bars), 95th percentile (dashes)", fontsize=10, loc="left")
+        ax.set_xlabel("boundary z")
+        ax.grid(alpha=0.3, axis="y")
+    axes[0].set_ylabel("greys")
+    axes[0].legend(fontsize=8)
+    fig.savefig(out / "steps.png", dpi=110)
+    plt.close(fig)
+
+
+def draw_maps(boxes, drift, grid, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    vers = list(dict.fromkeys(boxes["version"]))
+    panels = [(z, rng) for z in sorted(boxes["z"].unique()) if z in (3279, 12529) for rng in RANGES]
+    panels += [("drift", rng) for rng in RANGES]
+    fig, axes = plt.subplots(len(vers), len(panels), figsize=(2.6 * len(panels), 2.7 * len(vers) + 0.6),
+                             squeeze=False, layout="constrained")
+    im = None
+    for i, v in enumerate(vers):
+        for j, (z, rng) in enumerate(panels):
+            src = drift if z == "drift" else boxes[boxes["z"] == z]
+            s = src[(src["version"] == v) & (src["range"] == rng)]
+            m = np.full((grid, grid), np.nan)
+            for b, val in zip(s["box"], s["drift" if z == "drift" else "step"]):
+                gy, gx = map(int, b.split("-"))
+                m[gy, gx] = val
+            im = axes[i, j].imshow(m, cmap="RdBu_r", vmin=-25, vmax=25)
+            axes[i, j].set_title(f"{v}: {rng} {'drift' if z == 'drift' else f'step z {z}'}", fontsize=8)
+            axes[i, j].set_xticks([])
+            axes[i, j].set_yticks([])
+    fig.colorbar(im, ax=axes.ravel().tolist(), shrink=0.6, label="greys")
+    fig.suptitle("Predicted per-box steps at the two big layout changes and drift over the segment (stored "
+                 "orientation, 16 x 16 boxes)", fontsize=10)
+    fig.savefig(out / "maps.png", dpi=100)
+    plt.close(fig)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--final", required=True, help="the config the final volume was rendered with")
+    p.add_argument("--variant", action="append", default=[], metavar="NAME=CONFIG",
+                   help="a config with patchsolve.enabled (solved)")
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--boundaries", default="828,3279,12529,13771,15378,15057,17670")
+    p.add_argument("--half", type=int, default=32)
+    p.add_argument("--flicker-half", type=int, default=64, help="slices either side of each boundary for flicker")
+    p.add_argument("--drift", default="3279:12528", help="first:last z of the segment whose drift is measured")
+    p.add_argument("--drift-slices", type=int, default=400)
+    p.add_argument("--drift-every", type=int, default=4)
+    p.add_argument("--seam-half", type=int, default=200)
+    p.add_argument("--grid", type=int, default=16)
+    p.add_argument("--measured", type=Path, help="resin_steps.py output of the final volume (validation)")
+    args = p.parse_args(argv)
+    args.out.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+
+    cfg_f = load_config(args.final)
+    sl = load_slices(cfg_f)
+    zs_all = sorted(int(z) for z in sl["z"].unique())
+    slices = {int(z): {r["tile"]: r for r in g.to_dict("records")} for z, g in sl.groupby("z")}
+    canvas = Canvas(render.volume_paths(cfg_f)[1], args.grid)
+    thumbs = Thumbs(cfg_f)
+    stats = pd.read_csv(Path(cfg_f["output_dir"]) / "work" / "preview" / "stats.csv",
+                        dtype={"tile": str})[["z", "tile", "t_p50"]]
+    lv_f = canvas.plan[["z", "tile", "lo", "hi"]]
+    versions = [Version("final", cfg_f, lv_f, per_slice=False)]
+    summary = {"final": args.final, "variants": {}, "refstats_qc": {}}
+    bal_f = None
+    for spec in args.variant:
+        name, _, path = spec.partition("=")
+        cfg_v = load_config(path)
+        if not patchsolve.enabled(cfg_v):
+            sys.exit(f"{path}: patchsolve.enabled is false")
+        bal_f = intensity.balanced_scale(cfg_f) if bal_f is None else bal_f
+        bal_v = intensity.balanced_scale(cfg_v)
+        ver_v = Version(name, cfg_v, pd.DataFrame(columns=["z", "tile", "lo", "hi"]), per_slice=True)
+        st = intensity.load_refstats(cfg_f)
+        st = st[st["n_cells"] >= int(intensity.reference_settings(cfg_f)["min_cells"])]
+        proxy = proxy_refstats(cfg_f, versions[0], bal_f, ver_v, bal_v, thumbs, slices, st)
+        proxy.to_csv(args.out / f"refstats_{name}.csv", index=False, float_format="%.4f")
+        lv, qc = variant_levels(cfg_v, proxy)
+        lv.to_csv(args.out / f"levels_{name}.csv", index=False, float_format="%.3f")
+        ver_v.lv = lv.set_index(["z", "tile"])[["lo", "hi"]]
+        versions.append(ver_v)
+        summary["variants"][name] = path
+        summary["refstats_qc"][name] = {k: qc.get(k) for k in ("predicted_new", "segment_changes", "flags")}
+        print(f"{name}: levels predicted ({time.monotonic() - t0:.0f} s); proxy shift median "
+              f"{proxy['proxy_shift'].median():.1f}, width ratio {proxy['proxy_ratio'].median():.4f}", flush=True)
+
+    bounds = [int(b) for b in args.boundaries.split(",") if b]
+    d0, d1 = (int(v) for v in args.drift.split(":"))
+    seg_z = [z for z in zs_all if d0 <= z <= d1]
+    drift_first = seg_z[:args.drift_slices][::args.drift_every]
+    drift_last = seg_z[-args.drift_slices:][::args.drift_every]
+    near = sorted({q for b in bounds for q in zs_all if abs(q - b) <= args.flicker_half})
+    step_rows, box_rows, drift_rows, flick_rows, seam_rows = [], [], [], [], []
+    for ver in versions:
+        series = box_series(near, canvas, thumbs, slices, ver)
+        print(f"{ver.name}: {len(near)} slices around the boundaries ({time.monotonic() - t0:.0f} s)", flush=True)
+        for b in bounds:
+            st = steps_at(series, b, args.half, zs_all)
+            st["z"], st["version"] = b, ver.name
+            box_rows.append(st)
+            for rng in RANGES:
+                step_rows.append({"z": b, "version": ver.name, "range": rng,
+                                  **summary_row(st.loc[st["range"] == rng, "step"])})
+            win = series[(series["z"] >= b - args.flicker_half) & (series["z"] < b + args.flicker_half)]
+            for rng in RANGES:
+                s = win[win["range"] == rng][["z", "box", "value"]]
+                if s["z"].nunique() > 10:
+                    r, common = residuals(s, 9)
+                    flick_rows.append({"z": b, "version": ver.name, "range": rng, "common_sd": round(rsd(common), 3),
+                                       "own_sd": round(rsd(r["own"]), 3)})
+        ds = box_series(drift_first + drift_last, canvas, thumbs, slices, ver)
+        ds["side"] = np.where(ds["z"].isin(drift_last), "last", "first")
+        m = ds.groupby(["range", "box", "side"])["value"].mean().unstack("side")
+        dr = (m["last"] - m["first"]).rename("drift").reset_index()
+        dr["version"] = ver.name
+        drift_rows.append(dr)
+        print(f"{ver.name}: drift slices done ({time.monotonic() - t0:.0f} s)", flush=True)
+        cfg = ver.cfg
+        rel = intensity.inslice_relations(cfg)
+        lv = ver.lv.reset_index()
+        ss = seam_steps(rel, lv)
+        seam_rows.append({"version": ver.name, "where": "all", **summary_row(ss["step"])})
+        for b in bounds:
+            w = ss[(ss["z"] >= b - args.seam_half) & (ss["z"] < b + args.seam_half)]
+            seam_rows.append({"version": ver.name, "where": f"z {b} +-{args.seam_half}", **summary_row(w["step"])})
+        lf = levels_flicker(stats, lv)
+        flick_rows.append({"z": "all (levels)", "version": ver.name, "range": "tissue median",
+                           "common_sd": lf["flicker_common_sd"], "own_sd": lf["flicker_own_sd"]})
+
+    steps = pd.DataFrame(step_rows)
+    boxes = pd.concat(box_rows, ignore_index=True)
+    drift = pd.concat(drift_rows, ignore_index=True)
+    flick = pd.DataFrame(flick_rows)
+    seams = pd.DataFrame(seam_rows)
+    steps.to_csv(args.out / "steps.csv", index=False)
+    boxes.to_csv(args.out / "step_boxes.csv", index=False, float_format="%.3f")
+    drift.to_csv(args.out / "drift.csv", index=False, float_format="%.3f")
+    flick.to_csv(args.out / "flicker.csv", index=False)
+    seams.to_csv(args.out / "seams.csv", index=False)
+    summary["drift"] = {f"{v} {rng}": {"median": round(float(g["drift"].median()), 2),
+                                        "p10_p90": [round(float(q), 2) for q in g["drift"].quantile([0.1, 0.9])],
+                                        "boxes": int(g["drift"].notna().sum())}
+                        for (v, rng), g in drift.groupby(["version", "range"], sort=False)}
+
+    if args.measured:
+        meas = pd.read_csv(args.measured / "boundary_boxes.csv")
+        pred = boxes[boxes["version"] == "final"]
+        val = []
+        for b in bounds:
+            mb = meas[meas["z"] == b]
+            for rng in RANGES:
+                pb = pred[(pred["z"] == b) & (pred["range"] == rng)].set_index("box")["step"]
+                j = mb.set_index("box")[f"{rng}_step"].dropna().to_frame("measured").join(pb.rename("predicted"),
+                                                                                         how="inner")
+                if len(j) > 3:
+                    val.append({"z": b, "range": rng, "boxes": len(j), "corr": round(float(j.corr().iloc[0, 1]), 3),
+                                "measured_median": round(float(j["measured"].median()), 2),
+                                "predicted_median": round(float(j["predicted"].median()), 2),
+                                "measured_median_abs": round(float(j["measured"].abs().median()), 2),
+                                "predicted_median_abs": round(float(j["predicted"].abs().median()), 2)})
+        pd.DataFrame(val).to_csv(args.out / "validation.csv", index=False)
+        dm = args.measured / "segment_drift.csv"
+        if dm.exists():
+            md = pd.read_csv(dm)
+            seg = int(sl.loc[sl["z"] == d0, "segment"].iloc[0])
+            md = md[md["segment"] == seg]
+            pdft = drift[drift["version"] == "final"]
+            dv = {}
+            for rng in RANGES:
+                j = (md[md["series"] == rng].set_index("box")["drift"].to_frame("measured")
+                     .join(pdft[pdft["range"] == rng].set_index("box")["drift"].rename("predicted"), how="inner"))
+                if len(j) > 3:
+                    dv[rng] = {"boxes": len(j), "corr": round(float(j.corr().iloc[0, 1]), 3),
+                               "measured_median": round(float(j["measured"].median()), 2),
+                               "predicted_median": round(float(j["predicted"].median()), 2)}
+            summary["drift_validation"] = dv
+    summary["seconds"] = round(time.monotonic() - t0, 1)
+    (args.out / "predict.json").write_text(json.dumps(summary, indent=1, default=str))
+    draw(steps, args.out)
+    draw_maps(boxes, drift, args.grid, args.out)
+    with pd.option_context("display.width", 200):
+        print(steps.to_string(index=False))
+        print(seams.to_string(index=False))
+        print(flick.to_string(index=False))
+        print(json.dumps(summary["drift"], indent=1))
+        if (args.out / "validation.csv").exists():
+            print(pd.read_csv(args.out / "validation.csv").to_string(index=False))
+    print(f"wrote {args.out} ({time.monotonic() - t0:.0f} s)")
+
+
+if __name__ == "__main__":
+    main()

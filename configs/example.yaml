@@ -246,7 +246,21 @@ zrelations:                  # each tile against itself in the next slices (for 
   min_tissue: 0.05           # fraction of the thumbnail that must be tissue in both slices
   chunk_slices: 100          # selected z per array-task chunk
 
-refstats:                    # reference tissue median and lc32 on the common scale, at sampled slices
+patchsolve:                  # every tile's patches a gain and offset per slice, solved over the whole run (in testing)
+  enabled: false             # true: replaces the per-segment patchgrid shapes and intensity's tile balance (and
+                             # zrelations); needs overlaps.patch_grid > 0, balance_source: overlaps, per_slice: false
+  output: null               # a variant's name: its solution in work/patchsolve/<output>/ (the ties are shared)
+  chunk_slices: 100          # run: selected z per array-task chunk
+  min_pairs: 500             # thumbnail pixel pairs a tie bin (patch of one slice, patch of the next) needs
+  reject: 3.0                # pairs further than this many robust sigmas off a bin's line are dropped
+  z_weight: 0.1              # a median tie along z, relative to the median in-slice patch relation
+  cross_weight: 1.0          # ties across a tile layout change, times a tie along z
+  resin_weight: 1.0          # a tie bin's weight: its tissue share + resin_weight x the rest
+  smooth: 0.01               # neighbouring patches of a tile slice equal (weak: every patch has ties of its own)
+  prior: 0.01                # each tile slice's mean pulled to no change, relative to a z tie (~1 / prior slices)
+  shape_prior: 0.01          # each patch's deviation from its tile's mean pulled to no change, likewise
+
+refstats:                   # reference tissue median and lc32 on the common scale, at sampled slices
   enabled: true              # run_pipeline.sh: after patchgrid (for intensity.window: reference)
   every: 32                  # measure every N-th selected slice of each segment (and its last)
   region: null               # [x0, y0, x1, y1] volume voxels (null sides open), e.g. [7700, null, null, null]
@@ -411,7 +425,8 @@ movie:                       # fly-through MP4 (python -m pipeline.movie; sbatch
 # string, e.g. "04:00:00"), partition, gres. Unset keys keep the #SBATCH defaults of slurm/<step>.sbatch (partition: SBATCH_PARTITION
 # from slurm/site.sh, else the cluster's default).
 # Jobs: check, preview, preview_merge, refmask, refmask_merge, stitch, stitch_merge, align, align_solve, shading,
-# overlaps, overlaps_merge, patchgrid, zrelations, zrelations_merge, refstats, refstats_merge, intensity,
+# overlaps, overlaps_merge, patchgrid, zrelations, zrelations_merge, patchsolve, patchsolve_solve, refstats,
+# refstats_merge, intensity,
 # render_init, render, pyramid (one job per scale, each with this array size), export, slice_quality,
 # slice_quality_merge, qc_summary, precomputed_init, precomputed, precomputed_verify, upload, upload_finish.
 slurm:

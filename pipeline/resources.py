@@ -32,7 +32,7 @@ JOBS = {
     "refmask": (2, 8, 20), "refmask_merge": (2, 8, None),
     "stitch": (8, 32, 30), "stitch_merge": (2, 8, None), "align": (8, 16, 40), "align_solve": (4, 32, None),
     "shading": (2, 16, None), "overlaps": (2, 8, 40), "overlaps_merge": (2, 16, None), "patchgrid": (4, 16, None),
-    "zrelations": (2, 8, 30), "zrelations_merge": (2, 16, None),
+    "zrelations": (2, 8, 30), "zrelations_merge": (2, 16, None), "patchsolve": (2, 8, 40), "patchsolve_solve": (8, 48, None),
     "refstats": (4, 32, 40), "refstats_merge": (2, 8, None), "intensity": (2, 16, None),
     "render_init": (2, 16, None), "render": (8, 64, 30), "pyramid": (4, 8, 20), "export": (4, 24, None),
     "slice_quality": (2, 16, 40), "slice_quality_merge": (2, 32, None), "qc_summary": (2, 8, None),
@@ -43,13 +43,14 @@ JOBS = {
 # tasks are uneven (slices between two samples are stitched too where tiles move), the longest took 3 x the
 # mean, so its rate is set from the longest task, not the mean
 PER_GPX = {"preview": 11, "refmask": 8, "stitch": 60, "align": 31, "overlaps": 10, "zrelations": 4,
-           "slice_quality": 6}
+           "patchsolve": 4, "slice_quality": 6}
 # ... per output plane of a 700 Mpx canvas
 PER_PLANE = {"render": 18, "pyramid": 4, "precomputed": 70, "upload": 26}
 DESTREAK_PER_GPX = 135       # render with decurtaining from a reference: added per 10^9 raw pixels
 REFSTATS_PER_GPX = (220, 310)   # per 10^9 pixels of the sampled tile slices: plain, with decurtaining
 FIXED_HOURS = {"check": 2, "preview_merge": 1, "refmask_merge": 1, "stitch_merge": 1, "align_solve": 2, "shading": 1,
-               "overlaps_merge": 1, "patchgrid": 1, "zrelations_merge": 1, "refstats_merge": 1, "intensity": 1,
+               "overlaps_merge": 1, "patchgrid": 1, "zrelations_merge": 1, "patchsolve_solve": 2, "refstats_merge": 1,
+               "intensity": 1,
                "render_init": 1, "export": 2, "slice_quality_merge": 2, "qc_summary": 1,
                "precomputed_init": 1, "precomputed_verify": 2, "upload_finish": 2}
 NEEDED = ("slices", "tiles", "tile_px", "tile_images", "raw_gpx")
@@ -122,6 +123,7 @@ def auto(cfg):
         "align": math.ceil(S / int(get(cfg, "align.chunk_slices", 100))),
         "overlaps": math.ceil(S / int(get(cfg, "overlaps.chunk_slices", 100))),
         "zrelations": math.ceil(S / int(get(cfg, "zrelations.chunk_slices", 100))),
+        "patchsolve": math.ceil(S / int(get(cfg, "patchsolve.chunk_slices", 100))),
         "refstats": math.ceil(samples / int(get(cfg, "refstats.chunk_samples", 4))),
         "render": math.ceil(planes / int(get(cfg, "render.slab", 64))),
         "slice_quality": math.ceil(S / 50),
@@ -153,6 +155,9 @@ def auto(cfg):
     # per canvas pixel in the heaviest mode; 30 % headroom and 8 GB for the process
     out["render"]["mem"] = _gb(max(64, 1.3 * 128 * canvas * 700e6 / (down * down) / 1e9 + 8))
     out["export"]["mem"] = _gb(max(24, 2 * float(get(cfg, "export.max_gb", 4.0)) + 16))
+    # patchsolve's solve keeps one dense factor of a slice's patches (tiles x patch_grid^2) per slice
+    k = float(f["tiles"]) * int(get(cfg, "overlaps.patch_grid", 8) or 8) ** 2
+    out["patchsolve_solve"]["mem"] = _gb(max(48, 1.5 * S * k * k * 8 / 1e9 + 8))
     if S > 5000 and int(get(cfg, "intensity.balance_z_distance", 0) or 0) > 0:
         out["intensity"].update(mem="32G", time="02:00:00")
         out["zrelations_merge"]["mem"] = "16G"

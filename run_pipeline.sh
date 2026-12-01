@@ -2,16 +2,16 @@
 # Submit the em-pipe steps for one dataset to Slurm, each job waiting for the previous one.
 #
 # Usage: ./run_pipeline.sh CONFIG [--steps a,b,...] [--from STEP] [--to STEP] [--after JOBID] [--dry-run]
-#   steps (in order): check preview refmask stitch align shading overlaps patchgrid zrelations refstats intensity
-#                     render pyramid export quality summary precomputed upload
+#   steps (in order): check preview refmask stitch align shading overlaps patchgrid zrelations patchsolve refstats
+#                     intensity render pyramid export quality summary precomputed upload
 #   --steps a,b  only these steps (the first one waits for nothing)
 #   --from STEP  STEP and every later step
 #   --to STEP    every step up to and including STEP (with --from: the steps between the two)
 #   --after ID   the first job waits for Slurm job ID to finish successfully
 #   --summary-after ID[:ID...]  the summary job also waits for these jobs (e.g. another chain's last job)
 #   --dry-run    print the sbatch commands instead of submitting them
-# refmask, shading, overlaps, patchgrid, refstats, precomputed and upload run only when their enabled
-# setting is true; zrelations only when intensity.balance_z_distance > 0.
+# refmask, shading, overlaps, patchgrid, patchsolve, refstats, precomputed and upload run only when their enabled
+# setting is true; zrelations only when intensity.balance_z_distance > 0 and patchsolve is off (which replaces it).
 # quality: the per-slice quality flags (tools/slice_quality.py). summary: the QC page of the volume
 # (tools/qc_summary.py), the last job: it waits for every job submitted before it, whether they succeed or
 # not, so when a job fails (and the jobs after it are cancelled) the page says where the chain stopped and why.
@@ -25,7 +25,7 @@
 # the old volume), then  ./run_pipeline.sh CONFIG --from render.
 set -eo pipefail
 
-STEPS="check preview refmask stitch align shading overlaps patchgrid zrelations refstats intensity render pyramid export quality summary precomputed upload"
+STEPS="check preview refmask stitch align shading overlaps patchgrid zrelations patchsolve refstats intensity render pyramid export quality summary precomputed upload"
 usage() { sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "$1"; }
 
 CONFIG= SELECT= FROM= TO= AFTER= SUMMARY_AFTER= DRY=0
@@ -81,10 +81,11 @@ wanted() {  # wanted STEP: is STEP selected?
 
 # Everything needed from the config in two calls (python start-up can be slow on shared filesystems).
 VALUES=$(cfg --get output_dir render.num_scales precomputed.enabled upload.enabled shading.enabled \
-         overlaps.enabled patchgrid.enabled refmask.enabled refstats.enabled intensity.balance_z_distance)
+         overlaps.enabled patchgrid.enabled refmask.enabled refstats.enabled intensity.balance_z_distance \
+         patchsolve.enabled)
 SBATCH=$(cfg --sbatch-args)   # one line per job: the job, then its sbatch options, tab-separated
 { read -r OUT; read -r NUM_SCALES; read -r PRECOMPUTED; read -r UPLOAD; read -r SHADING
-  read -r OVERLAPS; read -r PATCHGRID; read -r REFMASK; read -r REFSTATS; read -r ZDIST; } <<< "$VALUES"
+  read -r OVERLAPS; read -r PATCHGRID; read -r REFMASK; read -r REFSTATS; read -r ZDIST; read -r PATCHSOLVE; } <<< "$VALUES"
 
 PREV=$AFTER
 CHAIN=()      # "name<TAB>job id" of every job submitted here, in order: the summary job reads it
@@ -167,11 +168,21 @@ if wanted patchgrid; then
   fi
 fi
 if wanted zrelations; then
-  if [ "${ZDIST:-0}" -gt 0 ] 2>/dev/null; then
+  if [ "$PATCHSOLVE" = true ]; then
+    echo "patchsolve.enabled is true (it ties the patches along z itself): zrelations skipped" >&2
+  elif [ "${ZDIST:-0}" -gt 0 ] 2>/dev/null; then
     submit zrelations em-zrelations-run zrelations run
     submit zrelations_merge em-zrelations-merge zrelations merge
   else
     echo "intensity.balance_z_distance is 0: zrelations skipped" >&2
+  fi
+fi
+if wanted patchsolve; then
+  if [ "$PATCHSOLVE" = true ]; then
+    submit patchsolve em-patchsolve-run patchsolve run
+    submit patchsolve_solve em-patchsolve-solve patchsolve solve
+  else
+    echo "patchsolve.enabled is false: patchsolve skipped" >&2
   fi
 fi
 if wanted refstats; then

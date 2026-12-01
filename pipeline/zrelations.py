@@ -124,12 +124,17 @@ class Thumbs:
     def has(self, z, tile):
         return (z, tile) in self.rows.index
 
-    def get(self, z, tile, key, tile_shape):
-        """(raw values, u, tissue mask), float32 / bool."""
+    def raw8(self, z, tile):
+        """The tile slice's uint8 thumbnail as stored (autoscaled to its p0.5-p99.5)."""
         r = self.rows.loc[(z, tile)]
         if r["npy"] not in self._npy:
             self._npy[r["npy"]] = np.load(self.dir / r["npy"], mmap_mode="r")
-        t8 = np.asarray(self._npy[r["npy"]][int(r["i"])])
+        return np.asarray(self._npy[r["npy"]][int(r["i"])])
+
+    def get(self, z, tile, key, tile_shape):
+        """(raw values, u, tissue mask), float32 / bool."""
+        r = self.rows.loc[(z, tile)]
+        t8 = self.raw8(z, tile)
         v = dithered(t8, float(r["p0_5"]), float(r["p99_5"]), _seed(z, tile))
         k = (key, tile_shape, t8.shape)
         if k not in self._u:

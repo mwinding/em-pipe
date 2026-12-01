@@ -28,6 +28,12 @@ applies too): the solve per slice takes every patch bin of work/overlaps/patches
 carried over to u (patchgrid.shape_corrected) and matched at its own centre, its gain weighted as
 in the patchgrid solve, instead of one relation per overlap; levels are then windows on u.
 
+With ``patchsolve.enabled`` every tile's patches have their own gain and offset in every slice, solved over the
+whole run by the patchsolve step (within slices, along z and across tile layout changes): each tile slice's gain
+and offset come from there (its maps' mean; render applies the rest as the tile slice's own shape) in place of the
+balance above, and as that scale is continuous over the whole run, the common window (``joint_window``) and the
+reference smoothing do not restart at segment changes (only at ``reference.breaks``).
+
 Starting windows (``intensity.window``): median (default) puts the tissue median (preview t_p50,
 background left out) at grey ``target_median`` and makes the tissue p5-p95 span ``target_span``
 greys, so brightness and contrast stay the same whatever is in the field of view (35h: percentile
@@ -75,7 +81,7 @@ import pandas as pd  # noqa: E402
 from scipy.sparse import coo_matrix  # noqa: E402
 from scipy.sparse.csgraph import connected_components  # noqa: E402
 
-from . import background, patchgrid, shading, transforms  # noqa: E402
+from . import background, patchgrid, patchsolve, shading, transforms  # noqa: E402
 from .cli import atomic_write, base_parser, setup  # noqa: E402
 from .config import deep_merge, get, qc_path, step_path  # noqa: E402
 from .preview import PERCENTILES, TISSUE, plot_tiles, save, thumb_to_tile, thumb_values  # noqa: E402
@@ -332,7 +338,12 @@ def balanced_scale(cfg):
         if get(cfg, "patchgrid.enabled", False) and c["balance_source"] != "overlaps":
             raise ValueError("patchgrid.enabled needs intensity.balance_source: overlaps (render applies the "
                              "patch shapes, which the thumbnail balance does not know)")
-        if zdist > 0:
+        if patchsolve.enabled(cfg):
+            # every tile slice's gain and offset from the patch solve (its patch maps' mean; render applies the
+            # rest as the tile slice's shape), one scale over the whole run
+            patchsolve.check_settings(cfg)
+            df = balance(cfg, df, patchsolve.tile_levels(cfg), 1, joint=True)
+        elif zdist > 0:
             df = balance(cfg, df, joint_measurements(cfg, df, zdist), 1, joint=True)
         elif c["balance_source"] == "overlaps":
             meas, every = overlap_measurements(cfg)
@@ -378,13 +389,14 @@ def spread(st, measure):
     raise ValueError(f"unknown measure {measure!r} (one of {MEASURES})")
 
 
-def block_ids(per_z, breaks=None):
+def block_ids(per_z, breaks=None, segments=True):
     """Per row of per_z (sorted by z, with segment): the block its window is set over. A new block
-    starts at every segment change and at the first slice at or after each z in ``breaks`` (a change
-    within a segment, e.g. a microscope setting changed mid-run)."""
+    starts at every segment change (not with segments false: patchsolve's one scale over the whole run)
+    and at the first slice at or after each z in ``breaks`` (a change within a segment, e.g. a microscope
+    setting changed mid-run)."""
     z = per_z["z"].to_numpy()
     seg = per_z["segment"].to_numpy()
-    new = np.r_[True, seg[1:] != seg[:-1]]
+    new = np.r_[True, seg[1:] != seg[:-1]] if segments else np.r_[True, np.zeros(len(z) - 1, bool)]
     for b in breaks or []:
         new |= (z >= b) & np.r_[True, z[:-1] < b]
     return np.cumsum(new) - 1
@@ -566,7 +578,7 @@ def reference_windows(cfg, df):
     per_z = df.groupby("z").agg(segment=("segment", "first"), pos=("pos", "first")).reset_index()
     st = st.assign(spread=spread(st, r["measure"]))
     per_z = per_z.merge(st[["z", "median", "spread"]], on="z", how="left")
-    per_z["block"] = block_ids(per_z, r["breaks"])
+    per_z["block"] = block_ids(per_z, r["breaks"], segments=not patchsolve.enabled(cfg))
     cols = {k: np.full(len(per_z), np.nan) for k in ("m_s", "c_s", "win_c")}
     adapt = r["per"] == "slice" and bool(r.get("adapt", True))
     # The sampled stats relative to their block's median, so one noise level fits blocks of any level
@@ -898,7 +910,10 @@ def z_distance(c):
 def inslice_relations(cfg):
     """The overlaps step's relations within slices as one table (z, a, b, gain, offset, n, gw, centre),
     u_a ~ gain u_b + offset: with patchgrid its patch bins carried over to the shape-corrected values (as
-    ``patch_measurements``), else relations.csv (as ``overlap_measurements``); gw the gain weight."""
+    ``patch_measurements``), else relations.csv (as ``overlap_measurements``); gw the gain weight. With
+    patchsolve the patch bins carried to the values its per-slice shapes give."""
+    if patchsolve.enabled(cfg):
+        return patchsolve.inslice_relations(cfg)
     if get(cfg, "patchgrid.enabled", False):
         p = deep_merge(patchgrid.DEFAULTS, {"patchgrid": cfg.get("patchgrid") or {}})["patchgrid"]
         shapes, R = patchgrid.load(cfg)
@@ -1056,7 +1071,7 @@ def balance(cfg, df, meas, every, joint=False):
                     int((~bal).sum()))
     b = df[bal]
     if joint:
-        common = joint_window(b, int(c["smooth_slices"]))
+        common = joint_window(b, int(c["smooth_slices"]), joined=patchsolve.enabled(cfg))
         for col in ("lo", "hi"):
             df.loc[bal, col] = (b["z"].map(common[col]) - b["o"]) / b["g"]
         return df
@@ -1066,8 +1081,11 @@ def balance(cfg, df, meas, every, joint=False):
     return df
 
 
-def joint_window(b, smooth):
+def joint_window(b, smooth, joined=False):
     """Per z (index): the common window (lo, hi) on the scale the tiles and slices were balanced to together.
+
+    joined (patchsolve: one scale over the whole run, tied across layout changes): smoothed over the whole run
+    instead of restarting at every block.
 
     On that scale a tile's tissue doesn't jump from slice to slice (the solve took the jumps out), so the
     window is each tile's own starting window of the slice (lo_raw, hi_raw; its running median would bring
@@ -1076,7 +1094,7 @@ def joint_window(b, smooth):
     steps by ~1 grey where it passes from one tile's content to another's), restarting at every block:
     smooth along z, and a tile's window (common - o) / g follows the tile's own jumps through its gain and
     offset."""
-    per_z = pd.DataFrame({"z": b["z"], "block": b["block"], "lo": b["g"] * b["lo_raw"] + b["o"],
+    per_z = pd.DataFrame({"z": b["z"], "block": 0 if joined else b["block"], "lo": b["g"] * b["lo_raw"] + b["o"],
                           "hi": b["g"] * b["hi_raw"] + b["o"]})
     per_z = per_z.groupby("z").agg(block=("block", "first"), lo=("lo", "median"), hi=("hi", "median")).sort_index()
     for col in ("lo", "hi"):

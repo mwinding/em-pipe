@@ -323,6 +323,39 @@ def test_plan_digest_is_the_one_from_before_zcorrect_was_removed(full):
     assert meta["digest"] == "64415a8595dccd699a843bbef5aa7473134a2a7e72beee9e1dc06edc12935bd8"
 
 
+def test_patchsolve_off_leaves_the_plan_digest_and_on_applies_each_tile_slices_map(truth, full, tmp_path):
+    """patchsolve off, whatever its other settings: the plan and its digest are those of before the step existed.
+    On: render applies each (z, tile)'s own map (patchsolve's maps.npz) before the window, so a map that raises one
+    tile slice's values changes that tile in that plane only, by the change over the window's width."""
+    from pipeline import patchsolve
+    cfg, out = _setup(tmp_path / "off", truth, patchsolve={"enabled": False, "prior": 0.5, "output": "x"})
+    meta, _ = render.plan_meta(render_cfg(cfg))
+    assert "patchsolve" not in meta and meta["digest"] == _meta(full[0])["digest"]
+
+    cfg, out = _setup(tmp_path / "on", truth, patchsolve={"enabled": True})
+    sl = pd.read_csv(out / "work" / "check" / "slices.csv", dtype={"tile": str})
+    n = len(sl)
+    sg, sc = np.ones((n, 2, 2)), np.zeros((n, 2, 2))
+    hit = int(np.flatnonzero((sl["z"] == 3).to_numpy() & (sl["tile"] == "0-1").to_numpy())[0])
+    sc[hit] = 1500.0
+    (out / "work" / "patchsolve").mkdir(parents=True)
+    np.savez(out / "work" / "patchsolve" / "maps.npz", z=sl["z"].to_numpy(), tile=sl["tile"].to_numpy(str), sg=sg,
+             sc=sc, g=np.ones(n), o=np.zeros(n), R=np.float64(30000.0), grid=np.int64(2))
+    _render(cfg)
+    assert _meta(out)["patchsolve"] == patchsolve.digest(render_cfg(cfg))
+    diff = _read(out).astype(int) - full[1].astype(int)
+    others = np.delete(diff, 3, axis=0)
+    assert np.abs(others).max() <= 1
+    changed = diff[3][diff[3] > 2]
+    expect = 1500.0 * 255 / (GAIN["0-1"] * (HI - LO))
+    assert changed.size > 500 and abs(np.median(changed) - expect) < 2
+
+
+def render_cfg(path):
+    from pipeline.config import load_config
+    return load_config(path)
+
+
 def test_tasks_markers_and_reinit(truth, full, tmp_path):
     ref = full[1]
     cfg, out = _setup(tmp_path, truth)

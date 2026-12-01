@@ -188,6 +188,11 @@ def combinations(cfg):
         if balanced and c.get("balance_source") != "overlaps":
             E.append("patchgrid.enabled needs intensity.balance_source: overlaps (render applies the patch shapes, "
                      "which the thumbnail balance does not know)")
+    if g("patchsolve.enabled"):
+        from . import patchsolve
+        attempt(patchsolve.check_settings, cfg)
+        if not overlaps:
+            E.append("patchsolve.enabled needs overlaps.enabled: true (the patch bins within slices it solves from)")
     if c.get("window") == "reference":
         attempt(intensity.reference_settings, cfg)
         for step in ("refmask", "refstats"):

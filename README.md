@@ -6,8 +6,8 @@ slice-to-slice drift, normalises intensity and writes a multi-resolution volume 
 [neuroglancer](https://github.com/google/neuroglancer). It runs as Slurm jobs on an HPC cluster.
 
 ```
-check → preview → refmask → stitch → align → shading → overlaps → patchgrid → zrelations → refstats → intensity
-      → render → pyramid → export → quality → summary → [precomputed] → [upload]
+check → preview → refmask → stitch → align → shading → overlaps → patchgrid → zrelations → [patchsolve] → refstats
+      → intensity → render → pyramid → export → quality → summary → [precomputed] → [upload]
 ```
 
 Steps in brackets run only when switched on. `quality` writes per-slice quality flags and `summary` the QC
@@ -78,6 +78,7 @@ A plain-language walk through the whole pipeline, with pictures: `docs/pipeline_
 | overlaps | (`overlaps.enabled`, on by default) The brightness relation (gain, offset) of every overlapping tile pair, measured on the raw tiles at 32 nm in every slice by a robust fit on pixel pairs, tissue and resin alike (`qc/overlaps.png`). With `overlaps.patch_grid` > 0 also one relation per pair of tile patches (each tile cut into a grid of patches), for patchgrid. |
 | patchgrid | (`patchgrid.enabled`, on by default) Smooth brightness maps within each tile for what the flat-field leaves near tile edges and corners (after Janelia's tile intensity correction, saalfeldlab/render): a gain and offset per patch, solved from the patch relations; their within-tile shape, the median over every 20th slice, per tile position and segment (`qc/patchgrid.png`). Intensity then balances the tiles on the patch relations with the shapes applied, and render applies flat-field and shape before each tile's window. |
 | zrelations | For `intensity.balance_z_distance` > 0 (the default is 1): each tile against itself in the next slice(s), from the tissue of the preview thumbnails, flat-fielded and shape-corrected as render corrects the tile, by matching the two slices' tissue percentiles (`qc/zrelations.png`). |
+| patchsolve | (`patchsolve.enabled`, off by default; in testing) Every tile's 8 x 8 patches get their own gain and offset in every slice, solved once over the whole run (as Janelia render's intensity correction with `--zDistance`): from the patch relations within slices, each patch tied to the same place in the next slice (from the preview thumbnails, resin and tissue alike), and, at a tile layout change, to whichever tiles of the last slice before it cover the same place in the aligned volume. Replaces the per-segment patch shapes and intensity's tile balance (and zrelations), so the within-tile brightness can follow a drift and layouts no longer stand apart (`qc/patchsolve.png`). |
 | refstats | For `intensity.window: reference` (`refstats.enabled`, on by default): the reference tissue's histogram (median, 5th–95th percentiles) at every `refstats.every`-th slice, measured inside the refmask on the 8 nm tiles with every correction render applies (flat-field, patch shapes, tile balance, and decurtaining when destreak is on), before any contrast window (`qc/refstats.png`). |
 | intensity | Per-tile contrast levels (the raw values render maps to 0 and 255), balanced across tile overlaps and smoothed over time. The balance comes from the preview thumbnails every few slices (`balance_source: thumbnails`) or from the overlaps step, slice by slice (`balance_source: overlaps`; with patchgrid, from the patch relations). With `balance_z_distance` > 0 the tiles of all slices are balanced in one solve, with each tile also matched to itself in the next slice (zrelations), as Janelia's render does with `--zDistance` (after TrakEM2's "Match intensities"): this removes the brightness jumps a slice's tiles share, which a slice-by-slice balance leaves as flicker along z. The window: `median` (the tissue's median at a set grey), `percentile`, or `reference` (the reference tissue at a set grey and width, so volumes match; below). |
 | render | Applies everything in one pass and writes OME-Zarr (Zarr v3, sharded), optionally downsampled; CLAHE; optional destreaking (filter, or swap from a second detector). |
@@ -266,6 +267,12 @@ A local export serves like any volume: `python3 -m pipeline.serve FOLDER` lists 
   Setting or changing `overlaps.patch_grid` re-measures every overlap chunk; new shapes change the
   levels and the render plan (render init then asks for `--overwrite`, and render run refuses to go on). With `patchgrid.enabled: false` and
   `overlaps.patch_grid: 0`, every output is as before the step existed.
+- **patchsolve** (off by default, in testing; `dev/2026-12_patch_solve/`) needs `overlaps.patch_grid` > 0,
+  `intensity.balance_source: overlaps` and `per_slice: false`; run it with its own `patchsolve.output`,
+  `refstats.output` and `intensity.output` (the neuropil statistics must be measured on its scale, which refstats
+  and intensity check). Its solve keeps one dense factor per slice (35h: about 16 GB; set `slurm.patchsolve_solve`).
+  With the scale continuous over the whole run, intensity's windows no longer restart at segment changes. Off,
+  every output, plan digest and refstats digest is as before the step existed.
 - Design notes and file formats: `docs/design.md`. Tests: `python -m pytest tests`.
 
 ## Fly-through movie

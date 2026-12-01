@@ -16,8 +16,9 @@ inputs or settings via the digest in render.json (refusing to re-create a volume
 Grey levels of a tile slice: raw values (destreaked when enabled), divided by the tile's flat-field
 (``shading``), with ``patchgrid`` mapped by the tile position's within-tile shape, then scaled by its
 window lo-hi from intensity/levels.csv (with patchgrid all three as one gain and one offset field
-per tile slice). ``run`` refuses when the flat-fields or shapes on disk are not the ones init
-planned with (re-solved, or switched off): re-run init with --overwrite.
+per tile slice). With ``patchsolve`` the shape is the tile slice's own (patchsolve's maps, per (z, tile)) in
+place of the tile position's. ``run`` refuses when the flat-fields, shapes or patch maps on disk are not the ones
+init planned with (re-solved, or switched off): re-run init with --overwrite.
 
 Geometry: output pixel (row i, col j) at downsample f is the mean of the aligned pixels
 ``origin_xy + (f*j, f*i) + [0, f)``. Pixel centres sit at integer coordinates (as in OpenCV).
@@ -51,7 +52,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from . import elastic, omezarr, patchgrid, shading, tilesolve, transforms
+from . import elastic, omezarr, patchgrid, patchsolve, shading, tilesolve, transforms
 from .cli import atomic_write, base_parser, my_chunks, setup, task_info
 from .config import deep_merge, get, removed_note, step_path
 from .slices import StackCache, load_slices, voxel_size_nm, z_values
@@ -175,6 +176,29 @@ def _whole(v, tol=1e-6):
 
 def _tile_plan(cfg):
     """Per selected (z, tile): file, index, size, transform tile -> aligned, levels lo/hi."""
+    plan = plan_geometry(cfg)
+    if not cfg["render"]["intensity"]:
+        plan["lo"], plan["hi"] = _fixed_window(cfg, plan)
+        log.info("render.intensity false: one raw window %g-%g for every tile slice", *plan[["lo", "hi"]].iloc[0])
+        return plan
+    from .intensity import levels_path   # intensity.output: a variant's own levels
+    levels = levels_path(cfg)
+    if levels.exists():
+        lv = pd.read_csv(levels, dtype={"tile": str})[["z", "tile", "lo", "hi"]]
+        plan = plan.merge(lv, on=["z", "tile"], how="left", validate="many_to_one")
+    else:
+        plan["lo"] = plan["hi"] = np.nan
+    n = int(plan["lo"].isna().sum())
+    if n:
+        log.warning("%s has no levels for %d of %d (z, tile): those tile slices are scaled to their "
+                    "own p0.5/p99.5", levels, n, len(plan))
+    return plan
+
+
+def plan_geometry(cfg):
+    """Per selected (z, tile): file, index, size, segment, transform tile -> aligned as render places the tile
+    (align's tile-level solve where it has one, else align after stitch; whole-px shifts with integer_shifts),
+    and blend."""
     sl = load_slices(cfg)
     if sl.empty:
         raise ValueError("no slices selected")
@@ -205,21 +229,6 @@ def _tile_plan(cfg):
     if local_z:
         log.info("%d slices from align's tile-level solve or elastic windows (blend %s there)", len(local_z),
                  cfg["render"]["local_blend"])
-    if not cfg["render"]["intensity"]:
-        plan["lo"], plan["hi"] = _fixed_window(cfg, plan)
-        log.info("render.intensity false: one raw window %g-%g for every tile slice", *plan[["lo", "hi"]].iloc[0])
-        return plan
-    from .intensity import levels_path   # intensity.output: a variant's own levels
-    levels = levels_path(cfg)
-    if levels.exists():
-        lv = pd.read_csv(levels, dtype={"tile": str})[["z", "tile", "lo", "hi"]]
-        plan = plan.merge(lv, on=["z", "tile"], how="left", validate="many_to_one")
-    else:
-        plan["lo"] = plan["hi"] = np.nan
-    n = int(plan["lo"].isna().sum())
-    if n:
-        log.warning("%s has no levels for %d of %d (z, tile): those tile slices are scaled to their "
-                    "own p0.5/p99.5", levels, n, len(plan))
     return plan
 
 
@@ -348,8 +357,9 @@ def _check_references(cfg, plan, settings):
     log.info("destreak: stripe parts swapped from reference files (%d checked)", plan["file"].nunique())
 
 
-def init(cfg, overwrite=False):
-    """Freeze the render plan and create the empty volume. Returns an exit code."""
+def plan_meta(cfg):
+    """(meta, plan): the render plan init would freeze now, with its digest in meta["digest"]; nothing is written
+    (e.g. to check that a code change leaves an existing volume's plan digest as it is)."""
     s = _settings(cfg)
     _refuse_zcorrect(cfg)
     f = s["downsample"]
@@ -379,17 +389,29 @@ def init(cfg, overwrite=False):
         "elastic": elastic.load(cfg),
         "planes": planes,
     }
-    _check_references(cfg, plan, meta["destreak"])
     pg = patchgrid.digest(cfg)
     if pg is not None:   # only when on: the same plan digest as volumes rendered before patchgrid existed
         patchgrid.load(cfg)   # missing shapes fail here, not in every run task
         meta["patchgrid"] = pg
+    ps = patchsolve.digest(cfg)
+    if ps is not None:   # likewise: per-slice patch maps (in place of the per-segment shapes) only when on
+        patchsolve.load(cfg)
+        meta["patchsolve"] = ps
     warps = _warps_for(tilesolve.load_warps(cfg), zs)
     if warps:   # likewise only when there are any
         meta["local_warps"] = warps
     digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     digest.update(plan.to_csv(index=False).encode())
     meta["digest"] = digest.hexdigest()
+    return meta, plan
+
+
+def init(cfg, overwrite=False):
+    """Freeze the render plan and create the empty volume. Returns an exit code."""
+    meta, plan = plan_meta(cfg)
+    s = meta["settings"]
+    zs = z_values(plan)
+    _check_references(cfg, plan, meta["destreak"])
 
     root, wdir = volume_paths(cfg)
     wdir.mkdir(parents=True, exist_ok=True)
@@ -421,7 +443,7 @@ def init(cfg, overwrite=False):
     n_slabs = math.ceil(meta["shape"][0] / s["slab"])
     log.info("created %s: shape %s (z, y, x), voxel %s nm, origin %s, %d slices -> %d planes in %d slabs "
              "(run array size <= %d)", root, meta["shape"], meta["voxel_nm"], meta["origin_xy"], len(zs),
-             len(planes), n_slabs, n_slabs)
+             len(meta["planes"]), n_slabs, n_slabs)
     return 0
 
 
@@ -536,7 +558,7 @@ def _append(cfg, s, plan, old, root, wdir):
     merged = pd.concat([old_plan[old_plan["z"].isin(kept_z)], new], ignore_index=True)[list(plan.columns)]
     merged = merged.sort_values(["z", "tile"], kind="stable").reset_index(drop=True)
 
-    meta = {k: v for k, v in old.items() if k not in ("digest", "created", "patchgrid")}
+    meta = {k: v for k, v in old.items() if k not in ("digest", "created", "patchgrid", "patchsolve")}
     meta.update(shape=[len(planes), *old["shape"][1:]], settings=s, destreak=_destreak_settings(cfg),
                 shading=shading.digest(cfg), elastic=fields, planes=planes)
     _check_references(cfg, plan, meta["destreak"])
@@ -544,6 +566,10 @@ def _append(cfg, s, plan, old, root, wdir):
     if pg is not None:
         patchgrid.load(cfg)
         meta["patchgrid"] = pg
+    ps = patchsolve.digest(cfg)
+    if ps is not None:
+        patchsolve.load(cfg)
+        meta["patchsolve"] = ps
     meta.pop("local_warps", None)
     warps = _warps_for(tilesolve.load_warps(cfg), merged["z"])
     if warps:
@@ -582,13 +608,13 @@ def plane_meta(cfg, old_meta, f, **settings):
     corrected values, so a plan that kept the old volume's corrections would misrender them.
     settings: render settings to override (e.g. clahe)."""
     w, h = old_meta["canvas_size_xy"]
-    meta = {k: v for k, v in old_meta.items() if k != "patchgrid"}
+    meta = {k: v for k, v in old_meta.items() if k not in ("patchgrid", "patchsolve")}
     meta.update({"downsample": f, "shape": [1, math.ceil(h / f), math.ceil(w / f)],
                  "settings": {**old_meta["settings"], "downsample": f, **settings},
                  "destreak": _destreak_settings(cfg), "shading": shading.digest(cfg)})
-    pg = patchgrid.digest(cfg)
-    if pg is not None:
-        meta["patchgrid"] = pg
+    for name, d in (("patchgrid", patchgrid.digest(cfg)), ("patchsolve", patchsolve.digest(cfg))):
+        if d is not None:
+            meta[name] = d
     return meta
 
 
@@ -673,6 +699,12 @@ class _Renderer:
         self.shapes, self.R = patchgrid.load(cfg) if meta.get("patchgrid") else ({}, None)
         if meta.get("patchgrid") and self.R is None:   # the plan's levels are windows on shape-corrected values
             raise ValueError("the render plan applies patchgrid shapes but patchgrid.enabled is false in the config")
+        # patchsolve: a shape per (z, tile) instead (patchgrid's composed with the slice's own patch maps)
+        self.per_slice = bool(meta.get("patchsolve"))
+        if self.per_slice:
+            self.shapes, self.R = patchsolve.load(cfg)
+            if self.R is None:
+                raise ValueError("the render plan applies patchsolve maps but patchsolve.enabled is false in the config")
         self.fields = {}
         self.segment = dict(zip(plan["z"], plan["segment"])) if "segment" in plan else {}
         self.kept = {}
@@ -810,10 +842,11 @@ class _Renderer:
         rows, cols = slice(r0, r1), slice(c0, c1)
         if self.R is not None and np.isfinite(t["lo"]) and np.isfinite(t["hi"]):
             # patchgrid: flat-field, the tile's shape and its window as one multiply-add
-            v = patchgrid.apply_fields(img, self._fields(key, field, (h, w)), (h, w), rows, cols, (t["lo"], t["hi"]))
+            v = patchgrid.apply_fields(img, self._fields(key, field, (h, w), t["z"]), (h, w), rows, cols,
+                                       (t["lo"], t["hi"]))
         else:
             if self.R is not None:   # no window: _normalise's fallback takes percentiles of the corrected values
-                img = patchgrid.apply_fields(img, self._fields(key, field, (h, w)), (h, w), rows, cols)
+                img = patchgrid.apply_fields(img, self._fields(key, field, (h, w), t["z"]), (h, w), rows, cols)
             elif field is not None:   # flat-field: divide by the tile's gain at these pixels
                 img = np.divide(img, shading.gain_window(field, (h, w), rows, cols), dtype=np.float32)
             v = _normalise(img, t["lo"], t["hi"])
@@ -867,8 +900,12 @@ class _Renderer:
         # Warping premultiplied values and weights separately keeps tile edges unbiased.
         return (slice(ya, yb), slice(xa, xb)), warp(v), warp(wt), cut
 
-    def _fields(self, key, field, tile_shape):
-        """patchgrid's gain and offset fields of a tile position (identity shape where it has none)."""
+    def _fields(self, key, field, tile_shape, z=None):
+        """patchgrid's gain and offset fields of a tile position (identity shape where it has none); with
+        patchsolve the tile slice's own (computed for every tile slice: one shape each)."""
+        if self.per_slice:
+            shape = self.shapes.get((int(z), key[1])) or patchgrid.identity(1)
+            return patchgrid.tile_fields(shape, self.R, field, tile_shape)
         k = (*key, *tile_shape)
         if k not in self.fields:   # threads may both compute it: the same result, no lock needed
             shape = self.shapes.get(key) or patchgrid.identity(1)
@@ -924,8 +961,8 @@ def run(cfg, task_id, num_tasks, overwrite=False):
     meta = json.loads(meta_path.read_text())
     # Every task reads the fields and shapes from disk: they must be the ones init planned with (the
     # levels were solved for them, and slabs already done keep their markers).
-    changed = [k for k, d in (("shading", shading.digest(cfg)), ("patchgrid", patchgrid.digest(cfg)))
-               if d != meta.get(k)]
+    changed = [k for k, d in (("shading", shading.digest(cfg)), ("patchgrid", patchgrid.digest(cfg)),
+                              ("patchsolve", patchsolve.digest(cfg))) if d != meta.get(k)]
     if changed:
         raise ValueError(f"{' and '.join(changed)} changed since {meta_path} was written (re-solved, or "
                          "switched on or off): re-run init with --overwrite")

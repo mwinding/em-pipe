@@ -3,7 +3,7 @@
 ``run`` (array over chunks of sampled slices): every ``refstats.every``-th selected slice of each
 segment (and each segment's last) is read at full resolution, and each tile gets exactly what render
 applies before the window: decurtaining (destreak, when enabled), flat-field (shading), the patchgrid
-shape, then the tile's gain and offset
+shape (with patchsolve the tile slice's own shape), then the tile's gain and offset
 onto the slice's common scale (intensity's tile balance, ``intensity.balanced_scale``; with
 intensity.balance_z_distance > 0 the scale the tiles and slices are balanced to together). Inside the
 reference tissue's cells (work/refmask, eroded by ``erode_cells``, optionally only those whose centre
@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage
 
-from . import patchgrid, refmask, shading
+from . import patchgrid, patchsolve, refmask, shading
 from .cli import atomic_write, base_parser, my_chunks, setup, task_info
 from .config import deep_merge, qc_path, step_dir, step_path
 from .preview import thumb_to_tile
@@ -134,8 +134,12 @@ def inputs_digest(cfg, go, zs, dsettings):
     of those slices on the common scale (``go``: {(z, tile): (g, o)}, from intensity.balanced_scale)."""
     rows = sorted((z, t, round(float(g), 6), round(float(o), 3)) for (z, t), (g, o) in go.items()
                   if z in zs and np.isfinite(g))
-    h = hashlib.sha256(json.dumps([settings_of(cfg), refmask.digest(refmask.settings_of(cfg)), shading.digest(cfg),
-                                   patchgrid.digest(cfg), dsettings, rows], sort_keys=True, default=str).encode())
+    parts = [settings_of(cfg), refmask.digest(refmask.settings_of(cfg)), shading.digest(cfg), patchgrid.digest(cfg),
+             dsettings, rows]
+    ps = patchsolve.digest(cfg)
+    if ps is not None:   # only when on: statistics measured before the setting existed keep their digests
+        parts.append(ps)
+    h = hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode())
     return h.hexdigest()[:16]
 
 
@@ -176,6 +180,9 @@ class Measurer:
         self.go = {(int(z), t): (g, o) for z, t, g, o in zip(bal["z"], bal["tile"], bal["g"], bal["o"])}
         self.fields = shading.load(cfg)
         self.shapes, self.R = patchgrid.load(cfg)
+        self.per_slice = patchsolve.enabled(cfg)
+        if self.per_slice:   # a shape per (z, tile), with the tile levels in self.go (intensity takes them from it)
+            self.shapes, self.R = patchsolve.load(cfg)
         self.cells = refmask.Cells(cfg)
         self.cell_px = self.cells.cell_px
         idx = pd.read_csv(step_path(cfg, "preview", "thumbs", "index.csv"), dtype={"tile": str})
@@ -218,6 +225,9 @@ class Measurer:
         key = (int(row["segment"]), row["tile"])
         field = self.fields.get(key)
         rows, cols = slice(0, h), slice(0, w)
+        if self.per_slice:
+            shape = self.shapes.get((int(row["z"]), row["tile"])) or patchgrid.identity(1)
+            return patchgrid.apply_fields(img, patchgrid.tile_fields(shape, self.R, field, (h, w)), (h, w), rows, cols)
         if self.R is not None:
             k = (*key, h, w)
             if k not in self._tile_fields:
