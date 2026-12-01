@@ -5,8 +5,9 @@ with window: reference, refstats' check (the statistics' digests against this co
     python dev/2026-12_patch_solve/scripts/digest_check.py [--unset render.voxel_size_nm ...] CONFIG [CONFIG ...]
 
 --unset KEY: the dotted setting set to null first (a setting added to the config after the volume was made, e.g.
-render.voxel_size_nm, whose null value leaves the plan as before it existed). When the digest differs, the
-recorded plan's keys that differ are listed. Exit code 1 when any digest differs.
+render.voxel_size_nm, whose null value leaves the plan as before it existed). --recorded-name: the volume's name as
+render.json records it (a volume renamed after it was made). When the digest differs, the recorded plan's keys
+that differ are listed. Exit code 1 when any digest differs.
 """
 import argparse
 import json
@@ -25,6 +26,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("configs", nargs="+")
     p.add_argument("--unset", action="append", default=[], metavar="KEY")
+    p.add_argument("--recorded-name", action="store_true")
     args = p.parse_args(argv)
     bad = 0
     for path in args.configs:
@@ -35,9 +37,11 @@ def main(argv=None):
             for k in parents:
                 node = node[k]
             node[last] = None
-        meta, plan = render.plan_meta(cfg)
         rj = render.volume_paths(cfg)[1] / "render.json"
         rec = json.loads(rj.read_text()) if rj.exists() else {}
+        if args.recorded_name and rec:
+            cfg["render"]["name"] = rec["settings"]["name"]
+        meta, plan = render.plan_meta(cfg)
         same = rec.get("digest") == meta["digest"]
         line = (f"{Path(path).name}{' (unset ' + ', '.join(args.unset) + ')' if args.unset else ''}: plan digest "
                 f"{'the same as' if same else 'DIFFERS from'} {rj} ({meta['digest'][:12]})")
