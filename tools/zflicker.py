@@ -1,7 +1,8 @@
 """Slice-to-slice brightness flicker in rendered volumes (what x-z and y-z views show as stripes), and in
 the raw tiles and display windows behind it.
 
-    python tools/zflicker.py --out DIR [--config C] [--scale 3] [--grid 6] [--box-px N] [--window 9] [NAME=VOLUME ...]
+    python tools/zflicker.py --out DIR [--config C] [--scale 3] [--grid 6] [--box-px N] [--window 9]
+                             [--grey-range NAME:LO:HI ...] [--min-frac 0.5] [NAME=VOLUME ...]
 
 Rendered volumes: per plane, the mean grey of each box of a grid x grid split of the plane at the given
 scale (pixels > 0 only; boxes less than half covered are left out). Tissue changes slowly over z and
@@ -10,6 +11,11 @@ brightness jumps don't, so a box's flicker is its mean minus the running mean of
 and the rest ("own": box minus common), each summarised by a robust standard deviation (1.4826 x MAD)
 in greys, and the common part's lag-1 autocorrelation (near -1: planes alternating bright and dark; near 0:
 independent jumps; positive: slower waves).
+
+With --grey-range NAME:LO:HI (repeatable) a box's mean counts only the pixels with greys LO-HI, one series per
+range from the same read: e.g. plain resin (bright and flat) and tissue measured apart at the same places,
+since a brightness step that is plain to see in flat resin can hide in tissue texture. --min-frac sets the
+share of a box that must hold data (or greys in the range) for it to count in a plane (default 0.5).
 
 The pyramid scales above 0 are downsampled in z as well (a plane at scale k averages 2^k slices), which
 hides most single-slice flicker. For slice-level flicker use --scale 0 with --box-px (e.g. 512): a square
@@ -52,37 +58,60 @@ def lag1(a):
     return float(np.corrcoef(x, y)[0, 1])
 
 
-def box_means(path, scale, grid, box_px=None):
+def parse_range(spec):
+    """'NAME:LO:HI' -> (NAME, LO, HI): the greys LO-HI (inclusive) counted as NAME, e.g. resin:200:254."""
+    name, lo, hi = spec.split(":")
+    lo, hi = int(lo), int(hi)
+    if not (name and 1 <= lo <= hi <= 255):
+        raise ValueError(f"expected NAME:LO:HI with 1 <= LO <= HI <= 255, got {spec!r}")
+    return name, lo, hi
+
+
+def _sums(a, axes, ranges):
+    """{name: (count, sum)} over ``axes`` of the pixels of a inside each range (name, lo, hi)."""
+    out = {}
+    for name, lo, hi in ranges:
+        m = (a >= lo) & (a <= hi)
+        out[name] = (m.sum(axis=axes), np.where(m, a, 0).sum(axis=axes, dtype=np.float64))
+    return out
+
+
+def box_means(path, scale, grid, box_px=None, ranges=None, min_frac=0.5):
     """DataFrame (z, box, value): mean grey of pixels > 0 per grid box and plane (with box_px, of a box_px
-    square at the centre of each grid cell instead of the whole cell)."""
+    square at the centre of each grid cell instead of the whole cell). A box counts in a plane when at least
+    min_frac of it holds such pixels.
+
+    With ranges [(name, lo, hi), ...]: {name: DataFrame} instead, each the mean of the pixels with greys lo-hi
+    only (and min_frac of the box in that range), e.g. plain resin and tissue measured apart, from one read."""
     from pipeline import omezarr
+    named = ranges is not None
+    ranges = list(ranges) if named else [("all", 1, 255)]
     arr = omezarr.open_scale(path, scale)
     nz, ny, nx = (int(v) for v in arr.shape)
     by, bx = ny // grid, nx // grid
-    rows = []
+    rows = {name: [] for name, _, _ in ranges}
     if box_px:
         b = min(int(box_px), by, bx)
         for gy in range(grid):
             for gx in range(grid):
                 y0, x0 = gy * by + (by - b) // 2, gx * bx + (bx - b) // 2
                 col = arr[:, y0:y0 + b, x0:x0 + b].read().result()
-                n = (col > 0).sum(axis=(1, 2))
-                s = col.sum(axis=(1, 2), dtype=np.float64)
-                rows += [(z, f"{gy}-{gx}", s[z] / n[z]) for z in range(nz) if n[z] >= 0.5 * b * b]
+                for name, (n, s) in _sums(col, (1, 2), ranges).items():
+                    rows[name] += [(z, f"{gy}-{gx}", s[z] / n[z]) for z in range(nz)
+                                   if n[z] > 0 and n[z] >= min_frac * b * b]
                 print(f"  {Path(path).name}: box {gy}-{gx} of {grid}x{grid}", flush=True)
-        return pd.DataFrame(rows, columns=["z", "box", "value"])
-    depth = int(arr.chunk_layout.read_chunk.shape[0] or 64)
-    for z0 in range(0, nz, depth):
-        slab = arr[z0:min(z0 + depth, nz), :by * grid, :bx * grid].read().result()
-        for i, plane in enumerate(slab):
-            a = plane.reshape(grid, by, grid, bx)
-            n = (a > 0).sum(axis=(1, 3))
-            s = a.sum(axis=(1, 3), dtype=np.float64)
-            for (gy, gx), cnt in np.ndenumerate(n):
-                if cnt >= 0.5 * by * bx:
-                    rows.append((z0 + i, f"{gy}-{gx}", s[gy, gx] / cnt))
-        print(f"  {Path(path).name}: planes {z0}-{min(z0 + depth, nz) - 1} of {nz}", flush=True)
-    return pd.DataFrame(rows, columns=["z", "box", "value"])
+    else:
+        depth = int(arr.chunk_layout.read_chunk.shape[0] or 64)
+        for z0 in range(0, nz, depth):
+            slab = arr[z0:min(z0 + depth, nz), :by * grid, :bx * grid].read().result()
+            for i, plane in enumerate(slab):
+                for name, (n, s) in _sums(plane.reshape(grid, by, grid, bx), (1, 3), ranges).items():
+                    for (gy, gx), cnt in np.ndenumerate(n):
+                        if cnt > 0 and cnt >= min_frac * by * bx:
+                            rows[name].append((z0 + i, f"{gy}-{gx}", s[gy, gx] / cnt))
+            print(f"  {Path(path).name}: planes {z0}-{min(z0 + depth, nz) - 1} of {nz}", flush=True)
+    frames = {name: pd.DataFrame(r, columns=["z", "box", "value"]) for name, r in rows.items()}
+    return frames if named else frames["all"]
 
 
 def residuals(df, window):
@@ -155,9 +184,18 @@ def main(argv=None):
     p.add_argument("--box-px", type=int, help="measure a square of this size (px at --scale) at the centre of each grid "
                    "cell instead of the whole cell: full z resolution at scale 0 without reading the whole volume")
     p.add_argument("--window", type=int, default=9, help="running-mean window over z (planes)")
+    p.add_argument("--grey-range", action="append", default=[], metavar="NAME:LO:HI",
+                   help="measure only the pixels with greys LO-HI (inclusive), as series 'VOLUME NAME'; repeat for "
+                   "several ranges read in one pass, e.g. --grey-range resin:205:254 --grey-range tissue:40:190")
+    p.add_argument("--min-frac", type=float, default=0.5, help="a box counts in a plane when at least this share of "
+                   "it holds data (or, with --grey-range, greys in the range)")
     args = p.parse_args(argv)
     if not args.volumes and not args.config:
         p.error("give at least one NAME=VOLUME, or --config")
+    try:
+        ranges = [parse_range(s) for s in args.grey_range] or None
+    except ValueError as e:
+        p.error(str(e))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     series = []
@@ -167,9 +205,15 @@ def main(argv=None):
         name, _, path = spec.partition("=")
         if not path:
             sys.exit(f"expected NAME=VOLUME, got {spec!r}")
-        series.append((name, box_means(path, args.scale, args.grid, args.box_px)))
+        got = box_means(path, args.scale, args.grid, args.box_px, ranges, args.min_frac)
+        series += [(f"{name} {r}", got[r]) for r, _, _ in ranges] if ranges else [(name, got)]
     results, frames, summary = [], [], {"scale": args.scale, "grid": args.grid, "window": args.window, "series": {}}
+    if ranges:
+        summary["grey_ranges"] = {r: [lo, hi] for r, lo, hi in ranges}
     for name, df in series:
+        if df.empty:
+            print(f"{name}: no box qualifies in any plane (left out)", flush=True)
+            continue
         df, common = residuals(df, args.window)
         s = summarise(df, common)
         summary["series"][name] = s

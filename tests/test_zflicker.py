@@ -52,3 +52,37 @@ def test_box_px_reads_a_centred_square(tmp_path):
     assert len(df) == 4 * nz
     v = df.set_index(["z", "box"])["value"]
     assert v[(0, "0-0")] == 200 and v[(0, "1-1")] == 100 and v[(5, "0-1")] == 110
+
+
+def test_grey_ranges_measure_resin_and_tissue_apart(tmp_path):
+    """A step in bright plain resin only (as a gain change about a tissue grey would make) is found in the resin
+    series and not in the tissue series of the same boxes; a box with too little resin is left out."""
+    nz, ny, nx = 30, 64, 64
+    data = np.full((nz, ny, nx), 120, np.uint8)
+    data[:, ::2, ::2] = 160                               # tissue texture: mean 130
+    data[:, :, 40:] = 220                                 # resin in the right part of each right-hand box
+    data[15:, :, 40:] = 223                               # a 3-grey step in the resin from plane 15
+    _volume(tmp_path / "v.ome.zarr", data)
+    got = zflicker.box_means(tmp_path / "v.ome.zarr", 0, 2, ranges=[("resin", 200, 254), ("tissue", 60, 190)],
+                             min_frac=0.2)
+    resin = got["resin"].set_index(["z", "box"])["value"]
+    tissue = got["tissue"].set_index(["z", "box"])["value"]
+    assert set(got["resin"]["box"]) == {"0-1", "1-1"}      # the left boxes hold no resin
+    assert resin[(14, "0-1")] == 220 and resin[(15, "0-1")] == 223
+    assert tissue[(14, "0-1")] == tissue[(15, "0-1")] == 130
+    zflicker.main(["--out", str(tmp_path / "out"), "--scale", "0", "--grid", "2", "--min-frac", "0.2",
+                   "--grey-range", "resin:200:254", "--grey-range", "tissue:60:190", f"V={tmp_path / 'v.ome.zarr'}"])
+    s = json.loads((tmp_path / "out" / "zflicker.json").read_text())
+    assert set(s["series"]) == {"V resin", "V tissue"} and s["grey_ranges"]["resin"] == [200, 254]
+    assert s["series"]["V resin"]["largest_common"][0][0] in (14, 15)          # the step, against its running mean
+    assert s["series"]["V tissue"]["flicker_total_sd"] == 0
+
+
+def test_parse_range_rejects_bad_ranges():
+    assert zflicker.parse_range("resin:200:254") == ("resin", 200, 254)
+    for bad in ("resin:0:254", "resin:250:200", ":1:2", "resin:1"):
+        try:
+            zflicker.parse_range(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
