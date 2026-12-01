@@ -66,6 +66,17 @@ def test_precomputed_resolution_and_provenance(tmp_path):
     assert (vol / "8_8_8" / "0.shard").read_bytes() == b"data"
 
 
+def test_nm_before_the_locations_and_per_axis(tmp_path):
+    root = _volume(tmp_path)
+    assert sv.main(["--nm", "8", str(root), "--dry-run"]) == 0          # --nm does not swallow the locations
+    assert sv.main(["--nm", "4,5,6", str(root)]) == 0
+    ds = json.loads((root / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
+    assert ds[0]["coordinateTransformations"][0]["scale"] == [6.0, 5.0, 4.0]   # stored z, y, x
+    for bad in ("8,8", "0", "x"):
+        with pytest.raises(SystemExit):
+            sv.main(["--nm", bad, str(root)])
+
+
 def test_refuses_a_folder_without_volume_metadata(tmp_path):
     with pytest.raises(FileNotFoundError):
         sv.run(str(tmp_path), [8, 8, 8])

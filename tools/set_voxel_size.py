@@ -1,10 +1,10 @@
 """Set the voxel size recorded in existing volumes' metadata (e.g. to the nominal 8 nm), without touching pixels.
 
-    python tools/set_voxel_size.py LOCATION [LOCATION ...] --nm 8 [--dry-run] [--credentials KEYFILE]
+    python tools/set_voxel_size.py --nm 8 LOCATION [LOCATION ...] [--dry-run] [--credentials KEYFILE]
 
 LOCATION is an OME-Zarr volume (a folder with zarr.json, as render writes) or a Neuroglancer precomputed volume
 (a folder, file:///path or gs://bucket/prefix with an ``info`` file, as precomputed exports). --nm is one number or
-x y z, the size of the full-resolution scale; every scale keeps its ratio to it (s1 twice the size, and so on), and
+X,Y,Z, the size of the full-resolution scale; every scale keeps its ratio to it (s1 twice the size, and so on), and
 OME-Zarr translations scale with it. Precomputed scale keys (``8_8_8``) are not renamed: only ``resolution``
 changes, and a note of the change is added to ``provenance``. Each file is rewritten whole and only when its
 values change; the old values are printed. Credentials for a bucket: a service-account key file (default
@@ -107,13 +107,17 @@ def run(location, nm_xyz, dry_run=False, credentials=DEFAULT_KEY):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("locations", nargs="+", help="OME-Zarr folders, precomputed folders, file:// or gs:// volumes")
-    p.add_argument("--nm", type=float, nargs="+", required=True, help="voxel size of the full-resolution scale: n or x y z")
+    p.add_argument("--nm", required=True, help="voxel size of the full-resolution scale: N, or X,Y,Z")
     p.add_argument("--dry-run", action="store_true", help="print the changes, write nothing")
     p.add_argument("--credentials", default=DEFAULT_KEY, help="service-account key file for gs:// (never copied)")
     a = p.parse_args(argv)
-    if len(a.nm) not in (1, 3) or min(a.nm) <= 0:
-        p.error("--nm takes one number > 0, or three (x y z)")
-    nm_xyz = a.nm * 3 if len(a.nm) == 1 else a.nm
+    try:
+        nm = [float(v) for v in a.nm.split(",")]
+    except ValueError:
+        nm = []
+    if len(nm) not in (1, 3) or min(nm) <= 0:
+        p.error("--nm takes one number > 0, or three as X,Y,Z")
+    nm_xyz = nm * 3 if len(nm) == 1 else nm
     for loc in a.locations:
         run(loc, nm_xyz, a.dry_run, a.credentials)
     return 0
