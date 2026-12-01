@@ -64,6 +64,8 @@ DEFAULTS = {
         "downsample": 1,            # integer binning factor f in x, y and z (1 = full resolution)
         "bbox": None,               # [xmin, ymin, xmax, ymax] in aligned px to render a region; null = all
         "rotate_deg": 0,            # 180: the volume rotated in x-y about the canvas centre (not mirrored)
+        "voxel_size_nm": None,      # the volume's voxel size in nm (number, or [x, y, z]), e.g. 8 for the nominal size;
+                                    # null: from the raw files' headers (their median)
         "integer_shifts": True,     # round translation-only transforms to whole px (no interpolation blur)
         # Grey levels: true uses intensity/levels.csv (per-tile windows, balanced, smoothed, per-slice).
         # false maps every tile slice through one fixed raw window (render.window), so the raw data's
@@ -115,6 +117,15 @@ def volume_paths(cfg):
 BLENDS = ("seam", "cut", "feather")
 
 
+def nominal_voxel_nm(v):
+    """render.voxel_size_nm (a number, or [x, y, z] as check.voxel_size_nm) as [z, y, x] floats > 0."""
+    xyz = [v] * 3 if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+    if not isinstance(xyz, (list, tuple)) or len(xyz) != 3 or not all(
+            isinstance(a, (int, float)) and not isinstance(a, bool) and a > 0 for a in xyz):
+        raise ValueError(f"render.voxel_size_nm must be a number > 0 or [x, y, z], got {v!r}")
+    return [float(xyz[2]), float(xyz[1]), float(xyz[0])]
+
+
 def _settings(cfg):
     """Validated render settings that shape the output (all but ``threads``)."""
     r = {k: v for k, v in cfg["render"].items() if k != "threads"}
@@ -136,6 +147,10 @@ def _settings(cfg):
         raise ValueError(f"render.rotate_deg must be 0 or 180, got {r['rotate_deg']!r}")
     if not r["rotate_deg"]:
         del r["rotate_deg"]   # unrotated: the same plan digest as volumes rendered before the setting existed
+    if r["voxel_size_nm"] is None:
+        del r["voxel_size_nm"]   # from the headers: the same plan digest as before the setting existed
+    else:
+        r["voxel_size_nm"] = nominal_voxel_nm(r["voxel_size_nm"])
     del r["append"]           # how init treats an existing volume, not what a plan renders
     m = r["append_margin_px"]
     if isinstance(m, bool) or not isinstance(m, int) or m < 0:
@@ -342,6 +357,10 @@ def init(cfg, overwrite=False):
     zs = z_values(plan)
     x0, y0, w, h = _canvas(plan, s["bbox"], s.get("append_margin_px", 0))
     vz, vy, vx = voxel_size_nm(cfg, plan["file"].unique())
+    if "voxel_size_nm" in s:
+        log.info("voxel size from render.voxel_size_nm, %s nm (z, y, x); the raw headers give %.7g, %.7g, %.7g nm",
+                 s["voxel_size_nm"], vz, vy, vx)
+        vz, vy, vx = s["voxel_size_nm"]
     planes = plane_sources(zs, f)
     meta = {
         "volume": s["name"],
