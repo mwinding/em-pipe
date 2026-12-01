@@ -17,7 +17,9 @@ work/render/<volume stem>/ (tiles.csv: each tile slice's transform and window lo
    (a plane holding slices from both sides is left out), for resin and tissue; at every plane boundary
    (the background spread of the estimator) and at the dataset's boundaries: seams (restarts, pauses,
    layout changes: slices.csv seam), segment changes and file changes (a new day file or part). Writes
-   steps_all.csv (per plane boundary: median and largest |step| over boxes) and boundaries.csv.
+   steps_all.csv (per plane boundary: median and largest |step| over boxes), boundaries.csv and
+   boundary_boxes.csv (every box's step at every boundary, with its centre in scale-0 voxels and its tile
+   before and after).
 3. Raw or window: in a box owned by one tile (not mixed) that holds both resin and tissue, the rendered
    resin-minus-tissue difference D = 255 (u_resin - u_tissue) / (hi - lo) (u: the flat-fielded raw value).
    D's flicker and steps along z are split into the window width's part (hi - lo) and the raw difference's
@@ -189,7 +191,10 @@ def main(argv=None):
     noise = {k: robust_sd(sa[f"{k}_common"]) for k in ("resin", "tissue")}
     noise_box = {k: robust_sd(np.concatenate([steps_at(V, kk, args.half) for kk in range(1, planes, 7)]))
                  for k, V in (("resin", R), ("tissue", T))}
-    brow = []
+    brow, per_box, same_tile = [], [], {}
+    W, H = meta_r["canvas_size_xy"]
+    by0, bx0 = (-(-H // f)) // grid * f, (-(-W // f)) // grid * f
+    centres = [(int((int(b.split("-")[0]) + 0.5) * by0), int((int(b.split("-")[1]) + 0.5) * bx0)) for b in boxes]
     for z, kind in sorted(bnd.items()):
         a, b = plane_edge(z, f)
         V = {}
@@ -200,6 +205,7 @@ def main(argv=None):
         tiles_before = pt[pt["plane"] == a - 1].set_index("box")["tile"]
         tiles_after = pt[pt["plane"] == b].set_index("box")["tile"]
         same = (tiles_before.reindex(boxes) == tiles_after.reindex(boxes)).to_numpy()
+        same_tile[z] = same
         row = {"z": z, "kind": kind}
         for k in ("resin", "tissue"):
             s = V[k]
@@ -212,8 +218,15 @@ def main(argv=None):
                 row[f"{k}_max_box"] = boxes[i]
         row["boxes_same_tile"] = int(same.sum())
         brow.append(row)
+        for j, bx_ in enumerate(boxes):
+            if np.isfinite(V["resin"][j]) or np.isfinite(V["tissue"][j]):
+                per_box.append({"z": z, "kind": kind, "box": bx_, "y": centres[j][0], "x": centres[j][1],
+                                "tile_before": tiles_before.get(bx_, ""), "tile_after": tiles_after.get(bx_, ""),
+                                "resin_step": round(float(V["resin"][j]), 2),
+                                "tissue_step": round(float(V["tissue"][j]), 2)})
     bd = pd.DataFrame(brow)
     bd.to_csv(out / "boundaries.csv", index=False)
+    pd.DataFrame(per_box).to_csv(out / "boundary_boxes.csv", index=False)
 
     # 3. raw or window: log D = log dU - log w, per box owned by one tile
     ptw = pt.set_index(["plane", "box"])
@@ -253,7 +266,7 @@ def main(argv=None):
         for name, M in (("D", logD), ("w", logw), ("U", logU)):
             Mx = np.vstack([M[:a], M[b:]]) if b > a else M
             sl[name] = steps_at(Mx, a, args.half)
-        okb = np.isfinite(sl["D"]) & np.isfinite(sl["w"])
+        okb = np.isfinite(sl["D"]) & np.isfinite(sl["w"]) & same_tile[z]   # within one tile only
         if okb.sum():
             st_rows.append({"z": z, "kind": kind, "boxes": int(okb.sum()),
                             "D_step_greys_median_abs": round(float(np.median(np.abs(sl["D"][okb]))) * Dm, 2),
