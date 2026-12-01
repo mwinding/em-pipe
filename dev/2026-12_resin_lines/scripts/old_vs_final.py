@@ -230,9 +230,14 @@ def cmd_align(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     res, guess = {}, args.z_guess
+    nz = fin.shape(0)[0]
+    edge = max(args.z_search0, 2 ** args.coarse_scale) + 1
     for zb in sorted(args.boundary):
         res[str(zb)] = {}
         for side, zr in (("before", zb - args.align_gap), ("after", zb + args.align_gap)):
+            zr = min(max(zr, edge), nz - 1 - edge)          # near the volume's ends: as far as it goes
+            if (zr < zb) != (side == "before"):
+                print(f"boundary {zb}: no slices {side} it far enough from the end for the offset", flush=True)
             r = align_one(fin, old, zr, guess, args)
             guess = r["dz"]
             res[str(zb)][side] = r
@@ -312,6 +317,14 @@ def measure_boundary(fin, old, zb, offs, args, out):
     ob_, oa_ = offs["before"], offs["after"]
     fb, fa = plane_range(zb, 0, 0, f, h)
     qb, qa = plane_range(zb, ob_["dz"], oa_["dz"], f, h)
+    # near the volume's ends: only planes both volumes have, the same number in both, nearest the boundary
+    nzf, nzo = fin.shape(S)[0], old.shape(S)[0]
+    fb, fa = [q for q in fb if 0 <= q < nzf], [q for q in fa if 0 <= q < nzf]
+    qb, qa = [q for q in qb if 0 <= q < nzo], [q for q in qa if 0 <= q < nzo]
+    nb, na = min(len(fb), len(qb)), min(len(fa), len(qa))
+    fb, qb, fa, qa = fb[len(fb) - nb:], qb[len(qb) - nb:], fa[:na], qa[:na]
+    if nb < max(1, h // 2) or na < max(1, h // 2):
+        raise SystemExit(f"boundary {zb}: too few planes on one side ({nb} before, {na} after)")
     sh = {s: (round(o["dy"] / f), round(o["dx"] / f)) for s, o in (("before", ob_), ("after", oa_))}
     F = np.concatenate([read_planes(fin, S, fb, 0, 0, Y, X), read_planes(fin, S, fa, 0, 0, Y, X)])
     O = np.concatenate([read_planes(old, S, qb, *sh["before"], Y, X), read_planes(old, S, qa, *sh["after"], Y, X)])
@@ -327,17 +340,20 @@ def measure_boundary(fin, old, zb, offs, args, out):
         ok = n >= args.min_frac * by * bx
         tab[f"n_{k}"] = n
         for name, V in (("final", F), ("old", O)):
-            means = np.array([box_sums(V[i], m, grid)[0] for i in range(2 * h)]) / np.maximum(n, 1)
-            tab[f"{name}_{k}_step"] = np.where(ok, means[h:].mean(axis=0) - means[:h].mean(axis=0), np.nan)
+            means = np.array([box_sums(V[i], m, grid)[0] for i in range(nb + na)]) / np.maximum(n, 1)
+            tab[f"{name}_{k}_step"] = np.where(ok, means[nb:].mean(axis=0) - means[:nb].mean(axis=0), np.nan)
             tab[f"{name}_{k}_level"] = np.where(ok, means.mean(axis=0), np.nan)
             # each volume's own grey range, plane by plane (as tools/zflicker.py --grey-range)
             lo, hi = RANGES[k]
-            M = np.full((2 * h, grid * grid), np.nan)
-            for i in range(2 * h):
+            M = np.full((nb + na, grid * grid), np.nan)
+            for i in range(nb + na):
                 mm = (V[i] >= lo) & (V[i] <= hi)
                 s, c = box_sums(V[i], mm, grid)
                 M[i] = np.where(c >= args.min_frac * by * bx, s / np.maximum(c, 1), np.nan)
-            tab[f"{name}_{k}_step_own_range"] = steps_at(M, h, h)
+            tab[f"{name}_{k}_step_own_range"] = steps_at(M, nb, h)
+    tab["planes_before_after"] = f"{nb}/{na}"
+    tab["final_planes"] = f"{fb[0]}-{fb[-1]}|{fa[0]}-{fa[-1]}"
+    tab["old_planes"] = f"{qb[0]}-{qb[-1]}|{qa[0]}-{qa[-1]}"
     # resin greys at scale S, both volumes, on the final's resin pixels
     rm = masks["resin"]
     greys = {"scale_s": {name: grey_stats(V[:, rm]) for name, V in (("final", F), ("old", O))},
