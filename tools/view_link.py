@@ -1,7 +1,8 @@
 """A neuroglancer link to served volumes as toggle layers (only the first one visible), opening at a given place.
 
     python tools/view_link.py [--port 8000] [--voxel-m X Y Z] [--position X Y Z] [--layout 4panel]
-                              [--cross-section-scale S] [--out FILE] NAME=VOLUME [NAME=VOLUME ...]
+                              [--cross-section-scale S] [--contrast NAME=LO,HI ...] [--out FILE]
+                              NAME=VOLUME [NAME=VOLUME ...]
 
 VOLUME is a volume's folder name as pipeline.serve serves it (``*.zarr`` or ``*.precomputed``), NAME the layer's
 name. Sources are pipeline.serve's (``zarr3://http://localhost:PORT/VOLUME/``); the dimensions are declared in x, y, z
@@ -25,13 +26,19 @@ from pipeline.serve import source  # noqa: E402
 PREFIX = "https://neuroglancer-demo.appspot.com/#!"
 
 
-def state(layers, port=8000, voxel_m=(8e-9, 8e-9, 8e-9), position=None, layout="xy", cross_section_scale=None):
-    """Neuroglancer state with one image layer per (name, volume), only the first visible."""
+def state(layers, port=8000, voxel_m=(8e-9, 8e-9, 8e-9), position=None, layout="xy", cross_section_scale=None,
+          contrast=None):
+    """Neuroglancer state with one image layer per (name, volume), only the first visible. contrast: {name: (lo,
+    hi)}, the greys the default shader spreads from black to white in that layer (its 'normalized' range)."""
     s = {"dimensions": {a: [float(v), "m"] for a, v in zip("xyz", voxel_m)},
          "displayDimensions": ["x", "y", "z"],
          "layers": [{"type": "image", "source": source(port, volume), "name": name, "visible": i == 0}
                     for i, (name, volume) in enumerate(layers)],
          "layout": layout}
+    for lay in s["layers"]:
+        if contrast and lay["name"] in contrast:
+            lo, hi = contrast[lay["name"]]
+            lay["shaderControls"] = {"normalized": {"range": [float(lo), float(hi)]}}
     if position is not None:
         s["position"] = [float(v) for v in position]
     if cross_section_scale is not None:
@@ -56,6 +63,10 @@ def check(url, s):
     want = [(lay["name"], [lay["source"]], lay["visible"]) for lay in s["layers"]]
     if got != want:
         diffs.append(f"layers {got} != {want}")
+    for m, lay in zip(v.layers, s["layers"]):
+        if "shaderControls" in lay and m.layer.shader_controls.to_json() != lay["shaderControls"]:
+            diffs.append(f"layer {lay['name']}: shaderControls {m.layer.shader_controls.to_json()} != "
+                         f"{lay['shaderControls']}")
     dims = v.dimensions.to_json()
     for a, (size, unit) in s["dimensions"].items():
         if a not in dims or dims[a][1] != unit or abs(float(dims[a][0]) - size) > 1e-6 * size:
@@ -79,6 +90,9 @@ def main(argv=None):
     p.add_argument("--position", type=float, nargs=3, metavar=("X", "Y", "Z"), help="where the view opens (voxels)")
     p.add_argument("--layout", default="xy", help="xy, xz, yz, 3d, 4panel, ...")
     p.add_argument("--cross-section-scale", type=float, help="zoom of the 2D panels (voxels per screen pixel)")
+    p.add_argument("--contrast", action="append", default=[], metavar="NAME=LO,HI",
+                   help="greys LO-HI spread from black to white in layer NAME (repeatable; the same volume can be "
+                   "listed twice under two names, e.g. as rendered and with plain resin stretched)")
     p.add_argument("--out", type=Path, help="also write the link to this file")
     args = p.parse_args(argv)
     layers = []
@@ -87,7 +101,17 @@ def main(argv=None):
         if not name or not volume:
             p.error(f"expected NAME=VOLUME, got {spec!r}")
         layers.append((name, volume.strip("/")))
-    s = state(layers, args.port, args.voxel_m, args.position, args.layout, args.cross_section_scale)
+    contrast = {}
+    for spec in args.contrast:
+        name, _, rng = spec.rpartition("=")
+        try:
+            lo, hi = (float(v) for v in rng.split(","))
+        except ValueError:
+            p.error(f"expected NAME=LO,HI, got {spec!r}")
+        if name not in [n for n, _ in layers] or not lo < hi:
+            p.error(f"--contrast {spec!r}: no such layer, or LO not below HI")
+        contrast[name] = (lo, hi)
+    s = state(layers, args.port, args.voxel_m, args.position, args.layout, args.cross_section_scale, contrast)
     url = link(s)
     diffs = check(url, s)
     if diffs:

@@ -355,10 +355,29 @@ def main(argv=None):
             with np.errstate(all="ignore"):
                 d = np.where(okd, np.nanmean(b, axis=0) - np.nanmean(a, axis=0), np.nan)
             drift[(int(s), k)] = d
-            drows += [{"segment": int(s), "series": k, "box": bx_, "y": centres[j][0], "x": centres[j][1],
-                       "drift": round(float(d[j]), 2), "z_first": int(idx[0] * f), "z_last": int(idx[-1] * f + f - 1)}
-                      for j, bx_ in enumerate(boxes) if np.isfinite(d[j])]
-    pd.DataFrame(drows).to_csv(out / "segment_drift.csv", index=False)
+            # the box's tile at both ends (one tile, never mixed, or ''), and that tile's window width change
+            t0, t1 = tile[idx[:h]], tile[idx[-h:]]
+            mx = np.nanmax(mixed[np.r_[idx[:h], idx[-h:]]], axis=0)
+            with np.errstate(all="ignore"):
+                dw = 100 * (np.nanmedian(w[idx[-h:]], axis=0) / np.nanmedian(w[idx[:h]], axis=0) - 1)
+            for j, bx_ in enumerate(boxes):
+                if not np.isfinite(d[j]):
+                    continue
+                one = (mx[j] == 0) and len(set(t0[:, j]) | set(t1[:, j])) == 1
+                drows.append({"segment": int(s), "series": k, "box": bx_, "y": centres[j][0], "x": centres[j][1],
+                              "tile": t0[0, j] if one else "", "drift": round(float(d[j]), 2),
+                              "window_width_change_pct": round(float(dw[j]), 2) if one else np.nan,
+                              "z_first": int(idx[0] * f), "z_last": int(idx[-1] * f + f - 1)})
+    dr = pd.DataFrame(drows)
+    dr.to_csv(out / "segment_drift.csv", index=False)
+    # Within one tile the window is one linear map per slice, so boxes of the same tile drifting apart (more than
+    # the window's width change can scale their difference) drifted apart in the raw data
+    within = dr[dr["tile"] != ""].groupby(["segment", "series", "tile"]).agg(
+        boxes=("drift", "size"), drift_min=("drift", "min"), drift_median=("drift", "median"),
+        drift_max=("drift", "max"), window_width_change_pct=("window_width_change_pct", "median")).reset_index()
+    within = within[within["boxes"] >= 3]
+    within.to_csv(out / "segment_drift_within_tiles.csv", index=False)
+    print(within.to_string(index=False))
     pb = pd.DataFrame(per_box)
     saw = []
     changes = [z for z, kind in sorted(bnd.items()) if "segment" in kind]

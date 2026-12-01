@@ -54,3 +54,20 @@ def test_neuroglancer_reads_it_back():
     zoomed = view_link.state([("old", "a.ome.zarr")], 8001, VOXEL, (1.5, 2.5, 3.5), "4panel", cross_section_scale=2)
     assert zoomed["crossSectionScale"] == 2.0 and view_link.check(view_link.link(zoomed), zoomed) == []
     assert view_link.check(view_link.link(zoomed), dict(zoomed, crossSectionScale=1.0))
+
+
+def test_contrast_sets_a_layers_range(tmp_path, capsys):
+    view_link.main(["--contrast", "resin=190,250", "plain=a.ome.zarr", "resin=a.ome.zarr"])
+    d = _decode(capsys.readouterr().out.strip())
+    assert "shaderControls" not in d["layers"][0]
+    assert d["layers"][1]["shaderControls"] == {"normalized": {"range": [190.0, 250.0]}}
+    for bad in ("nolayer=1,2", "resin=250,190", "resin=1"):
+        with pytest.raises(SystemExit):
+            view_link.main(["--contrast", bad, "plain=a.ome.zarr", "resin=a.ome.zarr"])
+
+
+def test_neuroglancer_reads_the_contrast_back():
+    pytest.importorskip("neuroglancer")
+    s = view_link.state([("plain", "a.ome.zarr"), ("resin", "a.ome.zarr")], 8001, VOXEL, (1.5, 2.5, 3.5), "4panel",
+                        contrast={"resin": (190, 250)})
+    assert view_link.check(view_link.link(s), s) == []
