@@ -59,6 +59,69 @@ sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scrip
     --unset render.voxel_size_nm --recorded-name <final configs>
 ```
 
+## The prediction checked against the final volume
+
+`predict.py` on the final config alone (`qc/resin_lines/patch_solve/final_only/`), against the steps
+`dev/2026-12_resin_lines/scripts/resin_steps.py` measured in the rendered final volume (64 nm, 16 x 16 boxes):
+
+| Boundary | Boxes resin / tissue | Correlation per box, resin / tissue | Median abs step measured / predicted, resin | Same, tissue |
+|---|---|---|---|---|
+| 828 | 91 / 191 | 0.997 / 0.997 | 2.82 / 2.70 | 3.53 / 3.66 |
+| 3279 | 66 / 196 | 0.998 / 0.997 | 8.94 / 9.03 | 8.79 / 9.36 |
+| 12529 | 23 / 186 | 0.997 / 0.999 | 12.01 / 12.11 | 5.47 / 5.79 |
+| 13771 | 22 / 166 | 0.988 / 0.992 | 0.83 / 0.88 | 1.41 / 1.35 |
+| 15378 | 23 / 122 | 0.999 / 0.996 | 3.19 / 3.22 | 2.24 / 2.32 |
+| 15057 (restart) | 27 / 160 | 0.927 / 0.974 | 2.30 / 2.56 | 1.08 / 1.21 |
+| 17670 (restart) | 92 / 82 | 0.769 / 0.945 | 3.75 / 4.71 | 0.93 / 0.86 |
+
+Drift over segment 2 (last minus first 400 slices, per box): correlation 0.991 (resin, 32 boxes) and 0.996 (tissue,
+208 boxes); median measured / predicted 17.0 / 18.5 (resin) and 11.4 / 11.6 (tissue). The thumbnails, flat-field,
+shapes, windows and render's placement therefore account for the steps and the drift the final volume shows,
+and the same prediction is used for the variants.
+
+## 35h: the solve
+
+Ties along z: 182 chunks over a 40-task array, the longest task 14.4 min, at most 1.8 GB; 5,575,707 tie bins
+(about 4,400-10,000 thumbnail pixel pairs each, residual rms 60-80 raw units, about a fifth of them mostly resin)
+and 5,014 across the five layout changes. Solve: 87,151 tile slices x 64 patches (5.6 million unknowns per stage)
+from 1,122,990 in-slice bins and those ties, 2.1-2.5 min for the two stages, about 3 min in all, 20.5 GB peak
+(8 CPUs). Mismatch at the relations' centres (robust SD, raw units; about 19 raw units per grey), no maps / solved:
+in-slice 1699 / 0.15, along z 155 / 1.7, across layout changes 618 / 16 (v1).
+
+Variants (all on the same ties; `prior` the tile levels' pull, `shape_prior` the within-tile maps'):
+v1 0.01 / 0.01 (the defaults); v2 0.01 / 0.001; v3 0.01 / 0.0001; v4 0.001 / 0.001; v5 0.0001 / 0.0001
+(numerically unstable: mismatches of 1e16, now refused by the solve); v6 as v1 with `resin_weight` 0;
+v1r and v1rn: v1's solution with the windows placed from the neuropil (`reference.brightness: reference`),
+v1rn also without adaptive smoothing. v1, v2 and v3 differ by at most 22 raw units in the within-tile maps (median
+4): the within-tile prior hardly matters, the ties set the maps.
+
+## 35h: predicted effect (qc/resin_lines/patch_solve/v1_v2_v3/)
+
+Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; v2 and v3 within 0.1 of v1):
+
+| Boundary | Final | v1 |
+|---|---|---|
+| 828 (layout, 3x3) | 2.7 / 3.7 | 1.9 / 1.8 |
+| 3279 (3x3 to 2x2) | 9.0 / 9.4 (p95 18 / 20) | 2.8 / 2.8 (p95 7 / 11) |
+| 12529 (layout) | 12.1 / 5.8 (p95 31 / 26) | 3.1 / 4.9 (p95 11 / 13) |
+| 13771 (layout) | 0.9 / 1.4 | 3.3 / 1.8 |
+| 15378 (layout) | 3.2 / 2.3 | 3.4 / 1.9 |
+| 15057 (restart) | 2.6 / 1.2 | 7.0 / 2.4 |
+| 17670 (restart) | 4.7 / 0.9 | 4.3 / 2.5 |
+
+- Drift over segment 2 (median over boxes, last minus first 400 slices): resin 18.4 -> 22.1, tissue 11.6 -> 10.8
+  (p10-p90 resin 6.9 to 25.6 -> -3.6 to 32.1): not removed.
+- Seam steps predicted from the in-slice relations (median / p95 of |step|): 1.17 / 4.29 -> 0.02 / 1.37 greys (the
+  solve fits the same relations, so this shows the maps keep the tiles matched, not an independent measure).
+- Flicker, from the levels over the whole run (each tile's tissue median in its window, against a 9-slice running
+  mean): shared by the slice 0.033 -> 0.023 greys, between tiles 0.082 -> 0.034; from the predicted boxes in the
+  128 slices around each boundary, at most 0.10 greys shared and 0.11 per box (final 0.11 and 0.18).
+- Neuropil standard with the predicted statistics: median grey p5 / p50 / p95 147.9 / 150.0 / 152.1, p5-p95 width
+  116.6 / 130.0 / 143.6.
+- At the layout changes 3279 and 12529 the solve takes out most of the step; what is left at 12529 and the new steps
+  at 13771 and at the restarts go opposite ways in resin and tissue (e.g. 15057: resin -7.0, tissue +0.9): a change of
+  contrast, from the windows' width or from the gains the ties set (see the next runs).
+
 ## Unchanged while off (1 Dec 2026)
 
 - The merged settings of the 35h and 37i final configs (plain and CLAHE) before and after the change differ only by
