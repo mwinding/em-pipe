@@ -17,6 +17,7 @@ adapting before they run again. General-purpose checks live in `tools/` instead.
 | [2026-11_a1001_flicker/](2026-11_a1001_flicker/) | 24 Nov 2026 | where A1001's slice-to-slice flicker comes from: raw tile jumps, and what the display windows leave of them |
 | [2026-11_zstep_correction/](2026-11_zstep_correction/) | 25-26 Nov 2026 | whether slice-thickness (z-step) correction matters: the zcorrect step's estimate on A1001 and 37i, its agreement between tiles, test slabs with and without it; and the step itself, removed from the pipeline on 26 Nov 2026 (`zcorrect_step/`: module, Slurm script, tests) |
 | [2026-11_shared_helpers/](2026-11_shared_helpers/) | 26 Nov 2026 | the check that sharing two small helpers (robust SD, 8-bit stretch) left every result as it was: the functions that used them, before and after, on synthetic data |
+| [2026-12_resin_lines/](2026-12_resin_lines/) | 1 Dec 2026 | brightness steps and stripes in plain resin in x-z and y-z views: measured in resin and tissue apart, at layout changes, seams and day files; drift within segments; the right-edge streaks |
 | [_assembly/](_assembly/) | 19 Nov 2026 | the scripts used to put this folder together (see below) |
 
 Curtain and EsB work (destreak tests, the curtain "arches") is in a separate repository,
