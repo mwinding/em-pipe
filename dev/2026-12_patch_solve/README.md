@@ -47,3 +47,23 @@ intensity correction does with `--zDistance` (written from its description; no c
 - **Off by default:** with `patchsolve.enabled: false` nothing is recorded in render's plan or refstats' digests,
   so existing volumes keep their plan digests (`tests/test_render.py`, `tests/test_patchsolve.py`,
   `scripts/digest_check.py` on the lab's final configs).
+
+## How it was run (35h)
+
+```
+./run_pipeline.sh <35h patchsolve config> --steps patchsolve          # ties along z (array), then the solve
+sbatch --dependency=afterok:<ties job> --cpus-per-task=8 --mem=96G slurm/patchsolve.sbatch <variant config> solve
+sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/predict.py --final <final config> \
+    --variant v1=<config> [...] --out <qc>/resin_lines/patch_solve/<name> --measured <qc>/resin_lines/steps_s3_g16
+sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/digest_check.py \
+    --unset render.voxel_size_nm --recorded-name <final configs>
+```
+
+## Unchanged while off (1 Dec 2026)
+
+- The merged settings of the 35h and 37i final configs (plain and CLAHE) before and after the change differ only by
+  the new `patchsolve` section (enabled: false).
+- Their render plans: the digest the new code computes equals the one in each volume's render.json, once the two
+  config changes made after those renders are undone for the check (`render.voxel_size_nm: 8`, added 1 Dec, and the
+  volume name, as render.json records it: the volumes were renamed on 27 Nov); tiles.csv identical. Their refstats: every sampled slice current (286 of 286 for
+  35h, 299 of 299 for 37i).

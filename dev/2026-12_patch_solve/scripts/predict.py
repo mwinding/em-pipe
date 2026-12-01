@@ -261,6 +261,19 @@ def variant_levels(cfg_v, proxy):
     return df[["z", "tile", "lo", "hi"]], qc
 
 
+def fixed_version(ver):
+    """The version through one window on its common scale: lo, hi = (L - o) / g, (H - o) / g per (z, tile), L and H
+    the medians over the run of its common window (g lo + o, g hi + o, median over a slice's tiles)."""
+    lv = ver.lv.reset_index().merge(ver.bal[["z", "tile", "g", "o"]], on=["z", "tile"], how="inner")
+    g, o = lv["g"].fillna(1.0), lv["o"].fillna(0.0)
+    L = float((g * lv["lo"] + o).groupby(lv["z"]).median().median())
+    H = float((g * lv["hi"] + o).groupby(lv["z"]).median().median())
+    out = copy.copy(ver)
+    out.name = f"{ver.name} fixed"
+    out.lv = lv.assign(lo=(L - o) / g, hi=(H - o) / g).set_index(["z", "tile"])[["lo", "hi"]]
+    return out
+
+
 # ----- measures --------------------------------------------------------------------------------------------------
 
 def steps_at(series, z, half, zs_all):
@@ -371,6 +384,10 @@ def main(argv=None):
     p.add_argument("--seam-half", type=int, default=200)
     p.add_argument("--grid", type=int, default=16)
     p.add_argument("--measured", type=Path, help="resin_steps.py output of the final volume (validation)")
+    p.add_argument("--fixed-window", action="store_true",
+                   help="also every version through one window on its common scale (the median over the run of its "
+                   "common window, mapped into each tile by its gain and offset): what the balance does on its own, "
+                   "without the windows' changes along z (versions named '<name> fixed')")
     args = p.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
@@ -407,6 +424,12 @@ def main(argv=None):
         summary["refstats_qc"][name] = {k: qc.get(k) for k in ("predicted_new", "segment_changes", "flags")}
         print(f"{name}: levels predicted ({time.monotonic() - t0:.0f} s); proxy shift median "
               f"{proxy['proxy_shift'].median():.1f}, width ratio {proxy['proxy_ratio'].median():.4f}", flush=True)
+        ver_v.bal = bal_v
+    if args.fixed_window:
+        bal_f = intensity.balanced_scale(cfg_f) if bal_f is None else bal_f
+        versions[0].bal = bal_f
+        for ver in list(versions):
+            versions.append(fixed_version(ver))
 
     bounds = [int(b) for b in args.boundaries.split(",") if b]
     d0, d1 = (int(v) for v in args.drift.split(":"))
