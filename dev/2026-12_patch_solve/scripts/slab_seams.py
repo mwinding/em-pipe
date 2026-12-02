@@ -34,8 +34,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tools"))
+sys.path.insert(0, str(REPO / "dev" / "2026-12_resin_lines" / "scripts"))     # old_vs_final.read_box
 
-F = 4          # the ownership render's downsample, = scale 2 of the stored pyramid
+F = 4         # the ownership render's downsample, = scale 2 of the stored pyramid
 
 
 def to_canvas(plane, canvas_hw, f, rotated):
