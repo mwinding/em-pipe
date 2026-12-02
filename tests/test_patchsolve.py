@@ -291,6 +291,31 @@ def test_pair_bins_finds_each_patch_relation_at_the_same_place():
             assert abs(r["gain"] * m + r["offset"] - want) < 15
 
 
+def test_pair_bins_gain_is_not_biased_by_a_sub_pixel_shift():
+    """The same fine texture in both slices, the later one placed 0.4, 0.3 px off: the bins' gains stay at 1 (an
+    interpolated pairing blurs the earlier slice and biased every gain upwards, about 0.7 % per slice pair on 35h)."""
+    h, w = 160, 160
+    yy, xx = np.mgrid[0:h, 0:w].astype(float)
+    rng = np.random.default_rng(4)
+    waves = [(rng.uniform(2.2, 6.0), rng.uniform(0, np.pi), rng.uniform(0, 2 * np.pi)) for _ in range(12)]
+
+    def tex(x, y):
+        return R0 + sum(300 * np.cos(2 * np.pi * (x * np.cos(t) + y * np.sin(t)) / L + p) for L, t, p in waves)
+
+    ub = tex(xx, yy).astype(np.float32)
+    ua = tex(xx + 0.4, yy + 0.3).astype(np.float32)
+    ok = np.ones((h, w), bool)
+    rows = patchsolve.pair_bins((ua, ok, ok), (ub, ok, ok), transforms.translation(0.4, 0.3),
+                                transforms.translation(0, 0), (h, w), (h, w), GRID, 400, 3.0)
+    gains = np.array([r["gain"] for r in rows if r["n"] > 1000])
+    assert len(gains) >= 9 and abs(np.median(np.log(gains))) < 0.002
+    # the same pairs with the earlier slice interpolated at the shifted places: biased (what the ties had before)
+    from scipy import ndimage
+    interp = ndimage.map_coordinates(ub.astype(float), [yy + 0.3, xx + 0.4], order=1, mode="nearest")
+    rel = overlaps.fit_relation(ua[2:-2, 2:-2].ravel(), interp[2:-2, 2:-2].ravel())
+    assert rel[0] > 1.03
+
+
 # ----- the whole step on a synthetic run ------------------------------------------------------------------------
 
 def test_solve_removes_seams_jumps_and_the_step_at_the_layout_change(run):

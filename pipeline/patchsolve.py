@@ -25,8 +25,8 @@ Relations (each u_a ~ gain u_b + offset between two patches, matched at the rela
   weight sqrt(n), the gain's also min(1, cnr / 10) ** patchgrid.gain_power (none below patchgrid.gain_cnr_min);
 - along z (``run``): every pair of consecutive selected slices, from the preview thumbnails turned into u
   (zrelations.Thumbs: flat-field and shape as render applies them): each thumbnail pixel of a tile in the later
-  slice is paired with the same place of the montage (render's tile transforms) in the earlier slice's tiles; the
-  pairs are binned by the patch they fall in on each side and every bin with ``min_pairs`` pairs gets a line
+  slice is paired with the earlier slice's pixel nearest to the same place of the montage (render's tile transforms;
+  nearest, as an interpolated pixel is blurred and biases the gain); the pairs are binned by the patch they fall in on each side and every bin with ``min_pairs`` pairs gets a line
   (overlaps.fit_relation: reduced major axis, pairs off the line by more than ``reject`` robust sigmas dropped).
   Within a tile layout the tile is paired with itself; at a layout change (a new segment) with every tile of the
   last slice before it whose footprint overlaps (the cross-layout ties). Resin and tissue alike (pixels at 0 or 255
@@ -72,7 +72,6 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pandas as pd
 import scipy.linalg
@@ -119,6 +118,7 @@ MEASURE_KEYS = ("chunk_slices", "min_pairs", "reject")   # what the ties depend 
 TIE_COLUMNS = ["z1", "tile1", "p1", "z2", "tile2", "p2", "cross", "gain", "offset", "n", "n_total", "rms", "cnr",
                "centre", "tissue"]
 VALID = (1, 254)   # thumbnail greys used (0 and 255 may be clipped)
+PAIRING = "nearest"   # how the earlier slice's pixel is found at a place (recorded with the ties; was bilinear)
 
 
 def settings_of(cfg):
@@ -204,29 +204,29 @@ def pair_bins(a, b, Ta, Tb, shape_a, shape_b, grid, min_pairs, reject):
     (the earlier slice, side 1) and tile slice a (the later, side 2), u_a ~ gain u_b + offset.
 
     a, b: (u, valid, tissue) thumbnail arrays of each; Ta, Tb: tile px -> aligned; shape_*: (height, width) of the
-    tiles. Every thumbnail pixel of a is paired with b's value at the same aligned place (bilinear); pairs where
-    either side is not valid are left out; each pair's patch on either side is the patch its place falls in."""
+    tiles. Every thumbnail pixel of a is paired with b's pixel nearest to the same aligned place; pairs where
+    either side is not valid are left out; each pair's patch on either side is the patch its place falls in.
+
+    Nearest, not interpolated: b resampled bilinearly at sub-pixel shifts is slightly blurred, so its spread and
+    with it the line's gain come out biased (35h: about +0.7 % per pair of consecutive slices in tissue, which the
+    solve turned into gain changes of about 10 % over a hundred slices)."""
     (ua, va, ta), (ub, vb, tb) = a, b
     Sa, Sb = thumb_to_tile(ua.shape, shape_a), thumb_to_tile(ub.shape, shape_b)
     M = transforms.compose(transforms.invert(Sb), transforms.compose(transforms.invert(Tb), transforms.compose(Ta, Sa)))
-    size = (ua.shape[1], ua.shape[0])
-    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
-    ub_on_a = cv2.warpAffine(np.ascontiguousarray(ub, np.float32), M, size, flags=flags,
-                             borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    ok_b = cv2.warpAffine(vb.astype(np.float32), M, size, flags=flags, borderMode=cv2.BORDER_CONSTANT,
-                          borderValue=0) > 0.999
-    tis_b = cv2.warpAffine(tb.astype(np.float32), M, size, flags=flags, borderMode=cv2.BORDER_CONSTANT,
-                           borderValue=0) > 0.5
-    ok = va & ok_b
-    if ok.sum() < min_pairs:
+    ii, jj = np.nonzero(va)
+    q = np.rint(transforms.apply(M, np.c_[jj, ii])).astype(int)           # b's nearest pixel (col, row)
+    inside = (q[:, 0] >= 0) & (q[:, 0] < ub.shape[1]) & (q[:, 1] >= 0) & (q[:, 1] < ub.shape[0])
+    ii, jj, q = ii[inside], jj[inside], q[inside]
+    keep = vb[q[:, 1], q[:, 0]]
+    ii, jj, q = ii[keep], jj[keep], q[keep]
+    if len(ii) < min_pairs:
         return []
-    ii, jj = np.nonzero(ok)
     pa = transforms.apply(Sa, np.c_[jj, ii])                               # tile px of a
-    pb = transforms.apply(transforms.compose(Sb, M), np.c_[jj, ii])        # tile px of b at the same place
+    pb = transforms.apply(Sb, q)                                           # tile px of b's paired pixel
     k_a = overlaps.patch_index(pa[:, 0], pa[:, 1], shape_a[1], shape_a[0], grid)
     k_b = overlaps.patch_index(pb[:, 0], pb[:, 1], shape_b[1], shape_b[0], grid)
-    u2, u1 = ua[ii, jj].astype(np.float64), ub_on_a[ii, jj].astype(np.float64)
-    tis = (ta[ii, jj] & tis_b[ii, jj])
+    u2, u1 = ua[ii, jj].astype(np.float64), ub[q[:, 1], q[:, 0]].astype(np.float64)
+    tis = ta[ii, jj] & tb[q[:, 1], q[:, 0]]
     key = k_b * grid * grid + k_a
     order = np.argsort(key, kind="stable")
     keys, starts = np.unique(key[order], return_index=True)
@@ -301,7 +301,7 @@ def _chunk_identity(cfg, zs, pairs, plan, thumbs):
     geo_rows = plan[plan["z"].isin(z_all)][["z", "tile", "height", "width", *transforms.COLUMNS]]
     keys = [(int(z), t) for z, t in zip(geo_rows["z"], geo_rows["tile"])]
     return {"settings": {k: s[k] for k in MEASURE_KEYS}, "grid": int(cfg["overlaps"]["patch_grid"]),
-            "valid": list(VALID), "pairs": [list(p) for p in pairs], "thumbs": thumbs.identity(keys),
+            "valid": list(VALID), "pairing": PAIRING, "pairs": [list(p) for p in pairs], "thumbs": thumbs.identity(keys),
             "geometry": hashlib.sha256(geo_rows.round(6).to_csv(index=False).encode()).hexdigest(),
             "shading": shading.digest(cfg), "patchgrid": patchgrid.digest(cfg)}
 
