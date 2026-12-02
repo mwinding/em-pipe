@@ -259,6 +259,7 @@ patchsolve:                  # every tile's patches a gain and offset per slice,
   smooth: 0.01               # neighbouring patches of a tile slice equal (weak: every patch has ties of its own)
   prior: 0.01                # each tile slice's mean pulled to no change, relative to a z tie (~1 / prior slices)
   shape_prior: 0.01          # each patch's deviation from its tile's mean pulled to no change, likewise
+  join_windows: true         # intensity's windows over the whole run | false: they restart at segment changes
 
 refstats:                   # reference tissue median and lc32 on the common scale, at sampled slices
   enabled: true              # run_pipeline.sh: after patchgrid (for intensity.window: reference)

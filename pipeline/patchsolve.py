@@ -107,6 +107,11 @@ DEFAULTS = {
         "smooth": 0.01,
         "prior": 0.01,            # a tile slice's mean over its patches pulled to no change, relative to a z tie
         "shape_prior": 0.01,      # each patch's deviation from its tile's mean pulled to no change, likewise
+        # intensity's windows on this scale: true: smoothed over the whole run (common window and reference statistics
+        # restart only at intensity.reference.breaks) | false: they restart at segment changes as without the step, so
+        # each layout's neuropil keeps its own width and position (35h: the joined windows left neuropil contrast steps
+        # of 5-11 greys at layout changes where the per-layout noise and contrast differ)
+        "join_windows": True,
     },
 }
 
@@ -122,6 +127,12 @@ def settings_of(cfg):
 
 def enabled(cfg):
     return bool(get(cfg, "patchsolve.enabled", False))
+
+
+def joined(cfg):
+    """True when intensity's windows run over the whole run without restarting at segment changes (patchsolve on
+    with join_windows)."""
+    return enabled(cfg) and bool(settings_of(cfg)["join_windows"])
 
 
 def check_settings(cfg):

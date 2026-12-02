@@ -31,8 +31,9 @@ in the patchgrid solve, instead of one relation per overlap; levels are then win
 With ``patchsolve.enabled`` every tile's patches have their own gain and offset in every slice, solved over the
 whole run by the patchsolve step (within slices, along z and across tile layout changes): each tile slice's gain
 and offset come from there (its maps' mean; render applies the rest as the tile slice's own shape) in place of the
-balance above, and as that scale is continuous over the whole run, the common window (``joint_window``) and the
-reference smoothing do not restart at segment changes (only at ``reference.breaks``).
+balance above. As that scale is continuous over the whole run, with ``patchsolve.join_windows`` the common window
+(``joint_window``) and the reference smoothing do not restart at segment changes (only at ``reference.breaks``);
+without it they restart there as they do without the step.
 
 Starting windows (``intensity.window``): median (default) puts the tissue median (preview t_p50,
 background left out) at grey ``target_median`` and makes the tissue p5-p95 span ``target_span``
@@ -578,7 +579,7 @@ def reference_windows(cfg, df):
     per_z = df.groupby("z").agg(segment=("segment", "first"), pos=("pos", "first")).reset_index()
     st = st.assign(spread=spread(st, r["measure"]))
     per_z = per_z.merge(st[["z", "median", "spread"]], on="z", how="left")
-    per_z["block"] = block_ids(per_z, r["breaks"], segments=not patchsolve.enabled(cfg))
+    per_z["block"] = block_ids(per_z, r["breaks"], segments=not patchsolve.joined(cfg))
     cols = {k: np.full(len(per_z), np.nan) for k in ("m_s", "c_s", "win_c")}
     adapt = r["per"] == "slice" and bool(r.get("adapt", True))
     # The sampled stats relative to their block's median, so one noise level fits blocks of any level
@@ -1071,7 +1072,7 @@ def balance(cfg, df, meas, every, joint=False):
                     int((~bal).sum()))
     b = df[bal]
     if joint:
-        common = joint_window(b, int(c["smooth_slices"]), joined=patchsolve.enabled(cfg))
+        common = joint_window(b, int(c["smooth_slices"]), joined=patchsolve.joined(cfg))
         for col in ("lo", "hi"):
             df.loc[bal, col] = (b["z"].map(common[col]) - b["o"]) / b["g"]
         return df

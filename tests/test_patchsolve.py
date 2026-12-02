@@ -352,6 +352,21 @@ def test_joined_windows_do_not_restart_at_segment_changes():
     assert blocks[19] == blocks[20] and blocks[29] != blocks[30]
 
 
+def test_windows_restart_at_segment_changes_without_join_windows(run, tmp_path, monkeypatch):
+    """patchsolve.join_windows false: the tile levels still come from the solve, but intensity's common window
+    restarts at the layout change as it does without the step."""
+    _, out, _, _ = run
+    cfg = config(tmp_path, out, join_windows=False)
+    c = load_config(cfg)
+    assert patchsolve.enabled(c) and not patchsolve.joined(c)
+    assert patchsolve.joined(load_config(run[2]))
+    seen = []
+    original = intensity.joint_window
+    monkeypatch.setattr(intensity, "joint_window", lambda b, s, joined=False: seen.append(joined) or original(b, s, joined))
+    df = intensity.balanced_scale(c)
+    assert seen == [False] and df["g"].notna().all()
+
+
 def test_solve_refuses_ties_measured_from_other_inputs(run, tmp_path):
     _, out, _, _ = run
     cfg = config(tmp_path, out, min_pairs=31, output="other")
