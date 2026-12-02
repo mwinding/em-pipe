@@ -425,6 +425,7 @@ def summarise(tab):
                 rows.append({"series": k, "volume": name, "measure": kind, "boxes": int(s.size),
                              "median": round(float(s.median()), 2) if s.size else np.nan,
                              "median_abs": round(float(s.abs().median()), 2) if s.size else np.nan,
+                             "p95_abs": round(float(s.abs().quantile(0.95)), 2) if s.size else np.nan,
                              "max_abs": round(float(s.abs().max()), 2) if s.size else np.nan})
         both = tab[[f"final_{k}_step", f"old_{k}_step"]].dropna()
         if len(both) > 3:
