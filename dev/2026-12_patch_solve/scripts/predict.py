@@ -284,6 +284,8 @@ def steps_at(series, z, half, zs_all):
     s = series[series["z"].isin(before + after)].copy()
     s["side"] = np.where(s["z"] >= z, "after", "before")
     m = s.groupby(["range", "box", "side"])["value"].agg(["mean", "count"]).unstack("side")
+    if ("count", "before") not in m.columns or ("count", "after") not in m.columns:   # no box in range on a side
+        return pd.DataFrame(columns=["range", "box", "step"])
     ok = (m[("count", "before")] >= half / 2) & (m[("count", "after")] >= half / 2)
     st = (m[("mean", "after")] - m[("mean", "before")])[ok]
     return st.rename("step").reset_index()
