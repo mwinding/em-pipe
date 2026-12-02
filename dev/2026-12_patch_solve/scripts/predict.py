@@ -26,7 +26,9 @@ Levels of a variant: intensity.compute_levels of its config, with the reference 
 predicted instead of measured: the final's statistics (measured at full resolution on the final's scale) shifted by
 the change of the neuropil's median between the two scales and scaled by the change of its p5-p95 width, both
 measured on the thumbnails inside the reference mask (work/refmask) at the same sampled slices. Nothing is written
-to work/.
+to work/. This proxy scatters (on 35h the width ratio's p5-p95 was 0.87-1.13 between sampled slices), so its windows
+are rough; with --work-levels a variant whose refstats and intensity have been run with its own config is predicted
+with its own levels instead.
 
 With --measured (tools/../dev/2026-12_resin_lines resin_steps.py output of the final volume): the predicted steps
 of the final against the measured ones, box by box (validation of the prediction).
@@ -386,6 +388,9 @@ def main(argv=None):
     p.add_argument("--seam-half", type=int, default=200)
     p.add_argument("--grid", type=int, default=16)
     p.add_argument("--measured", type=Path, help="resin_steps.py output of the final volume (validation)")
+    p.add_argument("--work-levels", action="store_true",
+                   help="a variant whose own levels exist (intensity run with its config, after refstats measured on its "
+                   "scale) is predicted with those levels and its reference QC instead of the predicted statistics")
     p.add_argument("--fixed-window", action="store_true",
                    help="also every version through one window on its common scale (the median over the run of its "
                    "common window, mapped into each tile by its gain and offset): what the balance does on its own, "
@@ -411,9 +416,20 @@ def main(argv=None):
         cfg_v = load_config(path)
         if not patchsolve.enabled(cfg_v):
             sys.exit(f"{path}: patchsolve.enabled is false")
-        bal_f = intensity.balanced_scale(cfg_f) if bal_f is None else bal_f
         bal_v = intensity.balanced_scale(cfg_v)
         ver_v = Version(name, cfg_v, pd.DataFrame(columns=["z", "tile", "lo", "hi"]), per_slice=True)
+        own = intensity.levels_path(cfg_v)
+        if args.work_levels and own.exists():
+            lv = pd.read_csv(own, dtype={"tile": str})[["z", "tile", "lo", "hi"]]
+            ver_v.lv, ver_v.bal = lv.set_index(["z", "tile"])[["lo", "hi"]], bal_v
+            versions.append(ver_v)
+            qc_json = Path(cfg_v["output_dir"]) / "qc" / f"{intensity._qc_name(cfg_v, 'intensity_reference')}.json"
+            qc = json.loads(qc_json.read_text()) if qc_json.exists() else {}
+            summary["variants"][name] = f"{path} (its own levels, {own})"
+            summary["refstats_qc"][name] = {k: qc.get(k) for k in ("predicted_new", "segment_changes", "flags")}
+            print(f"{name}: its own levels {own}", flush=True)
+            continue
+        bal_f = intensity.balanced_scale(cfg_f) if bal_f is None else bal_f
         st = intensity.load_refstats(cfg_f)
         st = st[st["n_cells"] >= int(intensity.reference_settings(cfg_f)["min_cells"])]
         proxy = proxy_refstats(cfg_f, versions[0], bal_f, ver_v, bal_v, thumbs, slices, st)
