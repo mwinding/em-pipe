@@ -12,14 +12,17 @@ intensity correction does with `--zDistance` (written from its description; no c
 |---|---|
 | `scripts/predict.py` | the steps at block boundaries (resin and tissue per box), the drift over a segment, seam steps and flicker predicted from the preview thumbnails for the final volume's levels and for patch-solve variants, without rendering; validated against the steps measured in the final volume |
 | `scripts/digest_check.py` | for existing configs: is the render plan digest the code computes now the one in the volume's render.json, and are the refstats current (the step must change nothing while it is off) |
+| `scripts/tie_gains.py` | the gain the ties along z carry from slice to slice, by the bins' share of tissue, summed along each segment (found the bias of the first, interpolated pairing) |
 
 ## Design
 
 - **Ties along z:** each patch of a tile against the same place in the next selected slice, from the preview
   thumbnails (128 nm) carried to the values intensity's in-slice patch relations are on (flat-field and patchgrid
-  shape): every thumbnail pixel of the later slice is paired with the earlier slice's value at the same place of the
-  aligned volume (render's tile transforms), pairs binned by the patch they fall in on each side, a robust line per
-  bin (as the overlaps step's patch bins). Within a layout the tile is paired with itself.
+  shape): every thumbnail pixel of the later slice is paired with the earlier slice's pixel nearest to the same place
+  of the aligned volume (render's tile transforms), pairs binned by the patch they fall in on each side, a robust
+  line per bin (as the overlaps step's patch bins). Within a layout the tile is paired with itself. Nearest, not
+  interpolated: the first version resampled the earlier slice bilinearly, which blurs it at sub-pixel shifts, and
+  every tie's gain came out too high (below).
 - **Resin:** included, as in the overlaps' bins. Plain resin is uniform material: a mostly-resin bin pins the
   brightness (offset) of its patch from slice to slice and, having little contrast, hardly its gain (the gain
   weight falls with the bin's contrast-to-noise as in patchgrid). The existing z-ties used tissue only, so resin
@@ -42,8 +45,9 @@ intensity correction does with `--zDistance` (written from its description; no c
 - **Use:** per (z, tile) the maps are composed with the patchgrid shape and split into a shape on the flat-fielded
   raw (mean 1 and 0) and the tile's gain and offset: intensity takes the tile levels in place of its balance, render
   and refstats the per-slice shape in place of the per-segment one. The scale is continuous over the whole run, so
-  intensity's common window and reference smoothing do not restart at segment changes. refstats must be measured on
-  the new scale (its digest includes the solution; intensity refuses statistics from another scale).
+  with `patchsolve.join_windows` (the default) intensity's common window and reference smoothing do not restart at
+  segment changes. refstats must be measured on the new scale (its digest includes the solution; intensity refuses
+  statistics from another scale).
 - **Off by default:** with `patchsolve.enabled: false` nothing is recorded in render's plan or refstats' digests,
   so existing volumes keep their plan digests (`tests/test_render.py`, `tests/test_patchsolve.py`,
   `scripts/digest_check.py` on the lab's final configs).
@@ -51,10 +55,12 @@ intensity correction does with `--zDistance` (written from its description; no c
 ## How it was run (35h)
 
 ```
-./run_pipeline.sh <35h patchsolve config> --steps patchsolve          # ties along z (array), then the solve
+./run_pipeline.sh <35h patchsolve config> --steps patchsolve,refstats,intensity   # ties, solve, statistics, levels
 sbatch --dependency=afterok:<ties job> --cpus-per-task=8 --mem=96G slurm/patchsolve.sbatch <variant config> solve
 sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/predict.py --final <final config> \
-    --variant v1=<config> [...] --out <qc>/resin_lines/patch_solve/<name> --measured <qc>/resin_lines/steps_s3_g16
+    --variant v1=<config> [...] [--work-levels] [--fixed-window] --out <qc>/resin_lines/patch_solve/<name> \
+    --measured <qc>/resin_lines/steps_s3_g16
+sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/tie_gains.py <config> <out>
 sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/digest_check.py \
     --unset render.voxel_size_nm --recorded-name <final configs>
 ```
@@ -86,16 +92,19 @@ Ties along z: 182 chunks over a 40-task array, the longest task 14.4 min, at mos
 and 5,014 across the five layout changes. Solve: 87,151 tile slices x 64 patches (5.6 million unknowns per stage)
 from 1,122,990 in-slice bins and those ties, 2.1-2.5 min for the two stages, about 3 min in all, 20.5 GB peak
 (8 CPUs). Mismatch at the relations' centres (robust SD, raw units; about 19 raw units per grey), no maps / solved:
-in-slice 1699 / 0.15, along z 155 / 1.7, across layout changes 618 / 16 (v1).
+in-slice 1699 / 0.15, along z 155 / 1.7, across layout changes 618 / 16 (v1, first round). refstats on a variant's
+scale: 60 tasks, the longest 18 min, at most 9.4 GB.
 
-Variants (all on the same ties; `prior` the tile levels' pull, `shape_prior` the within-tile maps'):
+## First round: ties paired by interpolation (1 Dec 2026)
+
+Variants, all on the same ties (`prior` the tile levels' pull, `shape_prior` the within-tile maps'):
 v1 0.01 / 0.01 (the defaults); v2 0.01 / 0.001; v3 0.01 / 0.0001; v4 0.001 / 0.001; v5 0.0001 / 0.0001
 (numerically unstable: mismatches of 1e16, now refused by the solve); v6 as v1 with `resin_weight` 0;
 v1r and v1rn: v1's solution with the windows placed from the neuropil (`reference.brightness: reference`),
-v1rn also without adaptive smoothing. v1, v2 and v3 differ by at most 22 raw units in the within-tile maps (median
-4): the within-tile prior hardly matters, the ties set the maps.
-
-## 35h: predicted effect (qc/resin_lines/patch_solve/v1_v2_v3/)
+v1rn also without adaptive smoothing; v1s and v4s: v1's and v4's solutions with the windows restarting at segment
+changes (`patchsolve.join_windows: false`). v1, v2 and v3 differ by at most 22 raw units in the within-tile maps
+(median 4): the within-tile prior hardly matters, the ties set the maps. Outputs: qc/resin_lines/patch_solve/
+v1_v2_v3, windows, v4_v6, segment_windows.
 
 Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; v2 and v3 within 0.1 of v1):
 
@@ -120,7 +129,20 @@ Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; v2
   116.6 / 130.0 / 143.6.
 - At the layout changes 3279 and 12529 the solve takes out most of the step; what is left at 12529 and the new steps
   at 13771 and at the restarts go opposite ways in resin and tissue (e.g. 15057: resin -7.0, tissue +0.9): a change of
-  contrast, from the windows' width or from the gains the ties set (see the next runs).
+  contrast.
+- On each version's own scale through one fixed window (`--fixed-window`, no window changes along z), median |step|
+  in tissue: v1 2.3 (828), 3.3 (3279), 4.7 (12529), 1.5-2.2 elsewhere; v4 3.1 (3279), 2.9 (12529), 0.06-0.9 elsewhere.
+- Windows placed from the neuropil (v1r, v1rn) or restarting at segment changes (v1s, v4s) were worse than v1's
+  (e.g. 12529 resin 9-11 greys; v1s at 3279 resin -10 uniformly).
+- The cause of the contrast changes: refstats measured on v1's and v4's scales (not predicted) gave neuropil p5-p95
+  widths of 116.6-143.6 and 106.7-144.4 greys at p5-p95 of the sampled slices (the final: 128.4-131.7), the same as
+  the predicted statistics had shown: the gains wander along z. `tie_gains.py` showed why: every tie carried a gain of
+  about +0.7 % per slice pair in tissue bins (0.58-0.89 % per segment; resin bins 0.3-1.4 %), because the earlier
+  slice was resampled bilinearly onto the later one's pixels, which blurs it at sub-pixel shifts and lowers its
+  spread. A constant bias cancels inside a long run of ties, but its variations (content, layout changes, restarts,
+  the run's ends) became gain changes over ~1 / prior slices. Fixed by pairing each pixel with the nearest one
+  (`tests/test_patchsolve.py`: a 0.4 px shift leaves the gains at 1; the interpolated pairing gave +3 % on that
+  texture); the ties are measured again.
 
 ## Unchanged while off (1 Dec 2026)
 
