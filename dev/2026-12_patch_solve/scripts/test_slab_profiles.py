@@ -23,6 +23,8 @@ def test_step_and_ramp(tmp_path):
         for cls in ("resin", "tissue"):
             rows += [("final " + cls, int(i), box, 100 + sgn * step[i], 0.0) for i in z]
             rows += [("slab " + cls, int(i), box, 100 + sgn * ramp[i], 0.0) for i in z]
+    rows += [("slab resin", int(i), "1-1", 140.0, 0.0) for i in z]   # a box the final has only in planes 0-9:
+    rows += [("final resin", int(i), "1-1", 140.0, 0.0) for i in z[:10]]   # no far step there, left out
     d = tmp_path / "zf"
     d.mkdir()
     pd.DataFrame(rows, columns=["series", "z", "box", "value", "resid"]).to_csv(d / "zflicker.csv", index=False)
@@ -31,6 +33,7 @@ def test_step_and_ramp(tmp_path):
     assert s.loc[("resin", "final"), "near_median_abs"] == 6 and s.loc[("resin", "final"), "far_median_abs"] == 6
     assert 3 < s.loc[("resin", "slab"), "near_median_abs"] < 5.5 and s.loc[("resin", "slab"), "far_median_abs"] == 6
     assert s.loc[("tissue", "slab"), "far_signed_by_final_median"] == 6      # the same direction in every box
+    assert s.loc[("resin", "slab"), "far_signed_by_final_median"] == 6 and s.loc[("resin", "slab"), "boxes"] == 3
     M = np.array([100 + step, 100 - step]).T
     np.testing.assert_allclose(sp.profile(M, b, 6, 6, np.array([1, -1])), step)
     assert (tmp_path / "out" / "profiles.png").exists()

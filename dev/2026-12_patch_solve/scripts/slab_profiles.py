@@ -81,7 +81,7 @@ def main(argv=None):
             rows.append({"class": cls, "box": box, **{f"{n}_near": near[n][i] for n in near},
                          **{f"{n}_far": far[n][i] for n in far}})
         for n in (args.final, args.slab):
-            ok = np.isfinite(near[n]) & np.isfinite(far[n])
+            ok = np.isfinite(near[n]) & np.isfinite(far[n]) & np.isfinite(sign)      # boxes the final has too
             a, f = near[n][ok], far[n][ok]
             summ.append({"class": cls, "volume": n, "boxes": int(ok.sum()),
                          "near_median_abs": round(float(np.median(np.abs(a))), 2),
