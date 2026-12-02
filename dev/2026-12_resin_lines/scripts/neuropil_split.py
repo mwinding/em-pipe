@@ -8,9 +8,9 @@ Per boundary (a slice z, the first after it) at --scale (default 3: 64 nm, each 
   per ~2 um cell of its 128 nm preview thumbnail; the mask the contrast standard is measured on), placed in the
   volume with the render plan (work/render/<volume stem>: each tile slice's transform, the 180 degree turn), for
   the middle slice of every plane used. Neuropil: tissue pixels inside the mask in every one of those slices and
-  more than --buffer-um inside its edge. Other tissue: tissue pixels covered by the tiles in every slice and more
-  than --buffer-um outside the mask in all of them. Pixels near the mask's edge, or where the slices disagree, are
-  in neither class.
+  more than --buffer-um inside its edge. Other tissue: tissue pixels that the mask scored as tissue (not
+  background: resin, off-sample) in every slice and more than --buffer-um outside the neuropil in all of them.
+  Pixels near the mask's edge, or where the slices disagree, are in neither class.
 - per --grid x --grid box, the step (mean of the planes after minus the planes before) in neuropil, other tissue,
   resin and all tissue (boxes with at least --min-frac of their pixels in the class);
 - per box, the step in tissue grey bands (--bands, by the pixel's median grey) and a line step = c + g (grey -
@@ -52,7 +52,7 @@ CLASSES = ("neuropil", "other", "resin", "tissue")
 # ---------------------------------------------------------------- measuring (no I/O; tested)
 def class_masks(med, data, np_all, np_any, covered, buffer_px):
     """{class: bool mask} from the median grey over the planes, the data mask, the neuropil mask in every slice
-    (np_all) and in any (np_any), and the tiles' cover in every slice."""
+    (np_all) and in any (np_any), and where the mask scored tissue (not background) in every slice."""
     tissue = data & (med >= RANGES["tissue"][0]) & (med <= RANGES["tissue"][1])
     resin = data & (med >= RANGES["resin"][0]) & (med <= RANGES["resin"][1])
     inner = ndimage.distance_transform_edt(np_all) > buffer_px if np_all.any() else np_all
@@ -131,7 +131,7 @@ class NeuropilMask:
         return self._shapes[npy]
 
     def place(self, z, f, h, w, y0=0):
-        """(neuropil, covered): bool (h, w), rows y0.. of the plane grid at downsample f, for slice z (or the
+        """(neuropil, scored tissue): bool (h, w), rows y0.. of the plane grid at downsample f, for slice z (or the
         nearest slice within 4 that has masks); and the slice used."""
         import cv2
         for dz in (0, -1, 1, -2, 2, -3, 3, -4, 4):
@@ -147,9 +147,10 @@ class NeuropilMask:
                 continue
             ts = self._thumb_shape(r.npy)
             m = self.refmask.to_pixels(code == self.refmask.CELL_REFERENCE, ts, self.c)
+            t = self.refmask.to_pixels(code != self.refmask.CELL_BACKGROUND, ts, self.c)
             M = self.ds.to_volume(zz, r.tile, ts, f)
             M[1, 2] -= y0
-            for a, out in ((m, npm), (np.ones(ts, bool), cov)):
+            for a, out in ((m, npm), (t, cov)):
                 out |= cv2.warpAffine(a.astype(np.uint8), M, (w, h), flags=cv2.INTER_NEAREST, borderValue=0) > 0
         return npm, cov, zz
 
@@ -208,12 +209,11 @@ def overlay(med, masks, grid, path, label):
     for k, col in (("neuropil", (0, 230, 255)), ("other", (255, 0, 200))):   # BGR: yellow, magenta
         m = masks[k]
         rgb[m] = 0.7 * rgb[m] + 0.3 * np.array(col)
-    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+    rgb = np.clip(rgb, 0, 255).astype(np.uint8)[::2, ::2]
     Y, X = img.shape
-    for g in range(1, grid):
-        rgb[g * Y // grid, :] = (90, 90, 90)
-        rgb[:, g * X // grid] = (90, 90, 90)
-    rgb = rgb[::2, ::2]
+    for g in range(1, grid):            # the boxes' edges, after halving
+        rgb[g * Y // grid // 2, :] = (90, 90, 90)
+        rgb[:, g * X // grid // 2] = (90, 90, 90)
     bar = np.full((60, rgb.shape[1], 3), 255, np.uint8)
     cv2.putText(bar, label, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2, cv2.LINE_AA)
     cv2.imwrite(str(path), np.vstack([bar, rgb]), [cv2.IMWRITE_PNG_COMPRESSION, 6])
@@ -245,8 +245,8 @@ def xz_view(vol, nm, args, zb, y, nz0, path, label):
 
     plain = np.repeat(A[:, :, None], 3, axis=2)
     lined = plain.copy()
-    cnt, _ = cv2.findContours(npm.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-    cv2.drawContours(lined, cnt, -1, (0, 230, 255), 1)
+    edge = npm & ~ndimage.binary_erosion(npm, border_value=1)     # the mask's edge, not the panel's
+    lined[edge] = (0, 230, 255)
     parts = []
     for img, text in ((plain, f"{label}: as stored"), (lined, "same, neuropil mask outlined (yellow)")):
         bar = np.full((50, img.shape[1] + 16, 3), 255, np.uint8)
@@ -351,7 +351,13 @@ def summarise(tab):
         ok = np.isfinite(a) & np.isfinite(b) & d["gain_g"].notna().to_numpy()
         pred = (d["gain_g"] * (d["level_other"] - d["level_neuropil"])).to_numpy()
         g, c = d["gain_g"].dropna(), d["gain_c"].dropna()
+        cg = d[["gain_c", "gain_g"]].dropna()
+        # boxes differ in how large their step is: if each box's step were k (grey - x0), g = c / (150 - x0); x0 from
+        # the slope of g on c over the boxes (through 0), and how closely g follows c
+        s = float((cg["gain_c"] * cg["gain_g"]).sum() / max((cg["gain_c"] ** 2).sum(), 1e-12)) if len(cg) else 0.0
         rec = {"boundary": zb, "kind": kind, "series": "gain fit over grey bands", "boxes": int(g.size),
+               "corr_c_g": round(float(np.corrcoef(cg["gain_c"], cg["gain_g"])[0, 1]), 3) if len(cg) > 3 else None,
+               "pivot_grey": round(PIVOT - 1.0 / s, 0) if s else None,
                "c_median": round(float(c.median()), 2) if c.size else None,
                "c_median_abs": round(float(c.abs().median()), 2) if c.size else None,
                "g_median": round(float(g.median()), 4) if g.size else None,
@@ -384,7 +390,8 @@ def main(argv=None):
     p.add_argument("--bands", type=lambda s: [int(v) for v in s.split(",")], default=[60, 120, 140, 160, 175, 196],
                    help="grey band edges (each band lo <= grey < hi)")
     p.add_argument("--control-offset", type=int, default=160, help="slices before each boundary for its control")
-    p.add_argument("--view-planes", type=int, default=64)
+    p.add_argument("--view-planes", type=int, default=100)
+    p.add_argument("--no-overlay", action="store_true", help="no overlay_z<Z>.png (e.g. a second run on a finer grid)")
     args = p.parse_args(argv)
     from pipeline.config import load_config
     from volume_compare import Volume
@@ -409,10 +416,11 @@ def main(argv=None):
             print(json.dumps(info), flush=True)
             if kind != "boundary":
                 continue
-            overlay(med, masks, args.grid, out / f"overlay_z{zb}.png",
-                    f"z {zb} (median of planes {info['planes_before'][0]}-{info['planes_after'][1]}, scale "
-                    f"{args.scale}, shown at half size): neuropil yellow, other tissue magenta, untinted: resin, "
-                    f"background, the {args.buffer_um:g} um margins and slices that disagree")
+            if not args.no_overlay:
+                overlay(med, masks, args.grid, out / f"overlay_z{zb}.png",
+                        f"z {zb} (median of planes {info['planes_before'][0]}-{info['planes_after'][1]}, scale "
+                        f"{args.scale}, half size): neuropil yellow, other tissue magenta; untinted: resin, "
+                        f"background, {args.buffer_um:g} um margins, slices that disagree, data on one side only")
             f = 2 ** args.scale
             for y in views.get(zb, []):
                 if y == "auto":
