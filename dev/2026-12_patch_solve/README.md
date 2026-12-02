@@ -144,6 +144,52 @@ Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; v2
   (`tests/test_patchsolve.py`: a 0.4 px shift leaves the gains at 1; the interpolated pairing gave +3 % on that
   texture); the ties are measured again.
 
+## Second round: ties paired by nearest pixel (2 Dec 2026; qc/resin_lines/patch_solve/nearest/)
+
+New ties (182 chunks, as before); `tie_gains.py` on them (qc/resin_lines/patch_solve/tie_gains_nearest/): tissue
+bins +0.05 to +0.08 % per slice pair (was +0.6 to +0.9 %), mixed bins within +-0.04 %, resin -0.15 to +0.02 %.
+v1 (prior 0.01) and v4 (prior 0.001) solved again (2 min each; mismatch along z 1.3 and 0.9 raw units, across
+layout changes 13.5 and 11.5), refstats measured on each scale (not predicted) and levels set from them, then
+`predict.py --work-levels --fixed-window`.
+
+Neuropil standard (intensity's reference QC, sampled slices): v1 median grey p5-p95 148.2-151.8, width 128.0-132.0
+(99.3 % within 5 % of 130); v4 148.7-151.3 and 128.1-132.0 (100 %); the final 149.0-151.2 and 128.4-131.7 (99.6 %).
+Neuropil steps across the segment changes (QC, 300 slices either side), grey / width: v4 at most 2.7 / 1.2 greys
+(12529: +2.7 / -0.2); v1 up to 2.6 / -4.4 (3279); the final at most 0.6 / 0.9 (it sets each segment's window apart).
+
+Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; p95 of |step| in brackets):
+
+| Boundary | Final | v1 | v4 |
+|---|---|---|---|
+| 828 (layout, 3x3) | 2.7 / 3.7 (9.7 / 11.5) | 2.0 / 1.8 (6.8 / 7.0) | 1.8 / 1.9 (6.6 / 7.0) |
+| 3279 (3x3 to 2x2) | 9.0 / 9.4 (18.1 / 20.0) | 2.9 / 3.4 (8.9 / 8.9) | 4.6 / 3.4 (8.9 / 9.2) |
+| 12529 (layout) | 12.1 / 5.8 (30.9 / 25.8) | 2.9 / 4.8 (12.2 / 13.3) | 4.3 / 4.1 (13.5 / 13.0) |
+| 13771 (layout) | 0.9 / 1.4 (3.4 / 4.7) | 1.2 / 1.2 (2.7 / 4.2) | 1.0 / 1.4 (3.5 / 4.5) |
+| 15378 (layout) | 3.2 / 2.3 (15.3 / 8.8) | 2.1 / 2.0 (12.9 / 8.4) | 2.3 / 1.7 (12.9 / 8.2) |
+| 15057 (restart) | 2.6 / 1.2 (4.1 / 5.0) | 0.9 / 0.8 (1.6 / 2.3) | 1.0 / 0.6 (1.9 / 2.4) |
+| 17670 (restart) | 4.7 / 0.9 (6.2 / 2.8) | 0.8 / 0.6 (2.8 / 2.8) | 0.5 / 0.4 (1.1 / 1.2) |
+
+- Largest box: lower than the final's everywhere except 13771 (resin / tissue 4.2 / 7.8 -> v1 5.9 / 9.9, v4
+  3.9 / 9.6) and 15378 in resin (16.4 -> 18.3, 17.5).
+- Maps (maps.png): the final's left-right pattern at 3279 (about +-15-20 greys) is mostly gone; at 12529 the dark field
+  edges are much reduced and a weaker pattern of up to about +-10 greys in tissue remains.
+- Drift over segment 2 (median over boxes): resin 18.4 -> 18.7 (v1), 18.2 (v4); tissue 11.6 -> 11.1, 11.2: unchanged.
+  The ties along z keep slow changes (as intended: slow content and real changes cannot be told from slow drift by
+  ties between neighbouring slices), and the windows follow the neuropil over 2001 slices.
+- Seam steps from the in-slice relations (median / p95 / largest |step|): 1.17 / 4.29 / 11.3 -> 0.02 / 1.40 / 4.8
+  (v1, v4 alike; fitted from the same relations, so not an independent measure).
+- Flicker: from the levels over the whole run (tissue median in its window against a 9-slice running mean), shared by
+  the slice 0.033 -> 0.018 greys, between tiles 0.082 -> 0.030 (v1, v4 alike); from the predicted boxes in the 128
+  slices around each boundary, shared by the slice at most 0.105 -> 0.029 (resin) and 0.035 -> 0.010 (tissue), per box
+  at most 0.184 -> 0.087.
+- On each scale through one fixed window (no window changes), tissue median |step| v4: 2.1 (828), 3.2 (3279), 4.6
+  (12529), 0.35-1.7 elsewhere.
+- Chosen for the test slabs: v4 (its config in the lab's 35h configs): both variants cut the big
+  steps and leave no boundary, seam or flicker measure worse in the median; v4 keeps the neuropil's contrast
+  continuous at the layout changes (QC steps at most 1.2 greys, v1 -4.4 at 3279), has the smaller changes at 13771
+  and the restarts, and holds the standard as the final does. The code defaults stay at 0.01 (prior 0.0001 was
+  numerically unstable on 35h; 0.001 was not).
+
 ## Unchanged while off (1 Dec 2026)
 
 - The merged settings of the 35h and 37i final configs (plain and CLAHE) before and after the change differ only by
