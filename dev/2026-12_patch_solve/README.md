@@ -13,6 +13,8 @@ intensity correction does with `--zDistance` (written from its description; no c
 | `scripts/predict.py` | the steps at block boundaries (resin and tissue per box), the drift over a segment, seam steps and flicker predicted from the preview thumbnails for the final volume's levels and for patch-solve variants, without rendering; validated against the steps measured in the final volume |
 | `scripts/digest_check.py` | for existing configs: is the render plan digest the code computes now the one in the volume's render.json, and are the refstats current (the step must change nothing while it is off) |
 | `scripts/tie_gains.py` | the gain the ties along z carry from slice to slice, by the bins' share of tissue, summed along each segment (found the bias of the first, interpolated pairing) |
+| `scripts/slab_seams.py` | tile-seam steps in a rendered test slab against the final, read from both stored volumes at 32 nm on the same pixels (the seams placed by `tools/seam_steps.py`'s ownership render), and the tile corners for views |
+| `scripts/slab_profiles.py` | step or ramp: per box, the change across a boundary near it (32 slices either side) and far from it (48-95 slices), and the median profile, in a slab and the final (from `tools/zflicker.py` on both) |
 
 ## Design
 
@@ -189,6 +191,64 @@ Median |step| over 64 nm boxes, greys, resin / tissue (32 slices either side; p9
   continuous at the layout changes (QC steps at most 1.2 greys, v1 -4.4 at 3279), has the smaller changes at 13771
   and the restarts, and holds the standard as the final does. The code defaults stay at 0.01 (prior 0.0001 was
   numerically unstable on 35h; 0.001 was not).
+
+## The test slabs, rendered (2 Dec 2026; qc/resin_lines/patch_solve/slabs/)
+
+Variant v4, 256 slices across each of the layout changes 3279 and 12529 (slices 3151-3406 and 12401-12656), on the
+final volume's canvas. Read-only comparisons with the final:
+
+```
+old_vs_final.py align|measure --final <final> --old <slab> --boundary <b - 96> --boundary <b> --boundary <b + 96> \
+    --z-guess -<z0> --z-search 4 --align-gap 24 --view-planes 16 --old-label slab --out <slabs>/old_vs_final_z<b>
+neuropil_split.py --config <final config> --volume <final> --boundary <b> --control-offset 96 --control-offset -96 \
+    --label final --second slab=<slab> --second-dz -<z0> --out <slabs>/neuropil_z<b>
+tools/zflicker.py --scale 0 --grid 6 --box-px 512 --min-frac 0.25 --grey-range resin:200:254 \
+    --grey-range tissue:60:195 --z-range final=<z0>:<z0 + 255> final=<final> slab=<slab>     # and --scale 3 --grid 16
+slab_profiles.py --zflicker <slabs>/zflicker_s3_z<b> --boundary-plane 16 --z0 <z0> --out <slabs>/profiles_z<b>
+slab_seams.py --config <final config> --final <final> --slab <slab> --slab-z0 <z0> --boundary <b> \
+    --planes 2,10,20,29,34,44,54,61 --out <slabs>/seams_z<b>
+tools/ortho_views.py <spec with "z_offset": z0 for the slab> <slabs>/views_z<b>_{s2,s0,corners}
+```
+
+- **Same geometry:** at all 12 places (each boundary and the two controls, either side) the slab's slice is the
+  final's slice minus z0 exactly (ncc 0.999 at 8 nm, the next slice 0.05-0.32), no x-y shift, none in the
+  quadrants. (The first run found no match at 2 of them: the scale-0 search took its x-y offset from a slice one
+  off; `old_vs_final.py` now registers every candidate slice on its own.)
+- **Steps at the boundary, 32 slices either side** (median |step| over 64 nm boxes, greys; p95 in brackets; each
+  volume's own grey ranges, as the prediction):
+
+| | 3279 final | predicted v4 | slab | 12529 final | predicted v4 | slab |
+|---|---|---|---|---|---|---|
+| resin | 8.9 (18.2) | 4.6 (8.9) | 4.4 (9.7) | 12.0 (29.3) | 4.3 (13.5) | 4.1 (12.5) |
+| tissue | 8.7 (20.0) | 3.4 (9.2) | 3.3 (9.1) | 5.5 (24.9) | 4.1 (13.0) | 3.9 (12.8) |
+
+  On the final's pixels (classes from the final, the same pixels in both; `neuropil_split.py`, boxes with 10 % of the
+  class): neuropil 3.7 -> 3.0 (3279) and 4.8 -> 6.6 (12529: signed median -0.4 -> +6.6, a uniform brightening of
+  the neuropil where the final's steps went both ways); other tissue 11.9 -> 4.1 and 12.0 -> 5.3; resin 11.6 -> 5.2
+  and 13.6 -> 4.6. Controls 96 slices before and after each boundary: at most 1.6 greys in both volumes and every
+  class.
+- **The change is spread, not removed** (`profiles_z<b>/profiles.png`): the final's change is a step from one slice
+  to the next; the slab's is a ramp over about 100-150 slices around the boundary (3279: from about 3200 to 3310;
+  12529: from about 12450, in tissue to about 12600, in resin still rising at the slab's end, with a step of about
+  2.5 greys at the boundary itself). Between the slices
+  48-95 before and 48-95 after the boundary (median |change| over boxes) the slab changes nearly as much as the
+  final, in the same direction: 3279 resin 7.8 -> 7.5, tissue 8.1 -> 6.9; 12529 resin 12.3 -> 8.7, tissue 5.8 ->
+  5.8. The 32-slice measure (and the prediction, which uses it) sees only the part of the ramp inside its windows.
+- **Seams** (`slab_seams.py`, 8 planes of 4 slices per slab, median / p95 of |step| over seams): 3279 before
+  resin 1.0 / 2.5 -> 0.5 / 2.0, tissue 2.5 / 5.8 -> 2.0 / 5.8; after resin 2.0 / 7.1 -> 1.0 / 2.0, tissue 2.3 -> 2.0;
+  12529 medians 0.5-2 in both, p95 after the boundary resin 3.0 -> 5.0, tissue 6.8 -> 9.3 (the measure's
+  resolution is 0.5 greys; a few seams read 30-65 in both volumes, not looked into).
+- **Flicker** (slice level: 6 x 6 squares of 512 px at 8 nm through the 256 slices, robust SD of the residual from a
+  9-slice running mean): 3279 resin shared / own 0.13 / 0.31 -> 0.15 / 0.34, tissue 0.06 / 0.24 -> 0.05 / 0.20;
+  12529 resin 0.19 / 0.40 -> 0.12 / 0.24, tissue 0.07 / 0.32 -> 0.06 / 0.30. No new flicker.
+- **By eye** (x-z and y-z at the places of the earlier views, whole width at 32 nm and 2048 px at 8 nm through all
+  256 slices; x-y of the whole plane at 32 nm and 16 um at tile corners; as stored and resin 190-250 stretched): the
+  sharp line at the boundary is gone in tissue and resin; stretched, the resin shows a soft gradient over the
+  slices around it instead. Tile seams and corners in plain resin are much fainter than in the final (3x3 corner at
+  3233, 2x2 corner at 3329). No 8 x 8 patch grid, block edges, halos at tissue edges or slice stripes; at the first
+  slice after 3279, stretched, the resin shows broad soft brightness differences of a few greys across the field.
+- **Links:** qc/resin_lines/patch_solve/view_slab_z<b>.txt (`tools/view_link.py --offset`: the slab placed at its
+  slices; layers final, the slab, and both with resin 190-250, opening at the boundary).
 
 ## Unchanged while off (1 Dec 2026)
 
