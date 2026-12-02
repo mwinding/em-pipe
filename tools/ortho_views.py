@@ -11,9 +11,13 @@ Greys are the volumes' own unless a volume has a ``stretch`` [lo, hi]: then lo-h
 volume can be listed twice, with and without a stretch, to show both. Each panel's grey percentiles
 (no-data 0 left out) are printed.
 
-Spec (JSON): {"volumes": [{"label": "...", "source": "...", "stretch": [lo, hi]}, ...],
+A volume with ``z_offset`` d holds the slices of the points' numbering from d on: its plane z - d is read for z
+(e.g. a test slab of a few hundred slices rendered from slice d of a full volume, on the same canvas), so the
+views of every volume show the same place and their rows the same slices.
+
+Spec (JSON): {"volumes": [{"label": "...", "source": "...", "stretch": [lo, hi], "z_offset": d}, ...],
               "points": [[z, y, x], ...], "size": 2048, "z_range": [z0, z1], "scale": 0}
-``points`` and ``z_range`` are in voxels of scale 0, ``size`` in px of ``scale``.
+``points``, ``z_range`` and ``z_offset`` are in voxels of scale 0, ``size`` in px of ``scale``.
 
   python tools/ortho_views.py SPEC.json OUT_DIR     # OUT_DIR/ortho_z<z>_y<y>_x<x>_{xy,xz,yz}.png
 """
@@ -92,13 +96,20 @@ def main(argv=None):
     p.add_argument("out", type=Path)
     args = p.parse_args(argv)
     spec = json.loads(args.spec.read_text())
-    vols = [(v["label"], Volume(v["source"]), v.get("stretch")) for v in spec["volumes"]]
+    vols = [(v["label"], Volume(v["source"]), v.get("stretch"), int(v.get("z_offset", 0))) for v in spec["volumes"]]
     size = int(spec.get("size", 2048))
     k = int(spec.get("scale", 0))
     f = 2 ** k
     args.out.mkdir(parents=True, exist_ok=True)
     for z, y, x in spec["points"]:
-        got = [(label, *views(v, int(z), int(y), int(x), size, spec.get("z_range"), k), st) for label, v, st in vols]
+        got = []
+        for label, v, st, d in vols:
+            zr = [int(a) - d for a in spec["z_range"]] if spec.get("z_range") else None
+            if not 0 <= int(z) - d < v.shape(0)[0]:
+                sys.exit(f"{label}: z {z} is outside its slices {d}-{d + v.shape(0)[0] - 1}")
+            if d:
+                label = f"{label} (its plane 0 = z {d})"
+            got.append((label, *views(v, int(z) - d, int(y), int(x), size, zr, k), st))
         y0, x0, za = got[0][2]
         n = {view: got[0][1][view].shape[1] for view in ("xy", "xz", "yz")}
         unit = "" if k == 0 else f" (scale {k}: x{f})"

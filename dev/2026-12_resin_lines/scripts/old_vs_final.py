@@ -1,6 +1,7 @@
 """Brightness steps in plain resin and tissue: an earlier render of a volume (e.g. the first delivery: per-slice
 overlap balance, flat-field and patch shapes per tile layout, tissue 1-99 % display windows, not decurtained, no
-z-balance) against the final one, at the same places.
+z-balance) against the final one, at the same places. The other volume can be any render of the same slices, e.g.
+a test slab of a few hundred slices (--z-guess: its z minus the final's; --old-label: its name in the views).
 
 The two volumes need not share z numbering or the x-y canvas. ``align`` finds, near each boundary (a slice z in
 the final's numbering, the first slice after the boundary), the offset (dz, dy, dx) in scale-0 voxels with
@@ -400,10 +401,10 @@ def measure_boundary(fin, old, zb, offs, args, out):
             where = f"y {cy * f}" if axis == "xz" else f"x {cx * f}"
             panels = [tick(a, row_), tick(b, row_)]
             labels = [f"final, as stored ({axis} at {where}; z {(zb // f - args.view_planes) * f} down, scale {S})",
-                      "old (first delivery), as stored, same place"]
+                      f"{args.old_label}, as stored, same place"]
             for lo, hi in ((190, 250),):
                 panels += [tick(stretch(a, lo, hi), row_), tick(stretch(b, lo, hi), row_)]
-                labels += [f"final, greys {lo}-{hi} stretched", f"old, greys {lo}-{hi} stretched"]
+                labels += [f"final, greys {lo}-{hi} stretched", f"{args.old_label}, greys {lo}-{hi} stretched"]
             p = out / f"z{zb}_{axis}_{where.replace(' ', '')}.png"
             cv2.imwrite(str(p), stack(panels, labels))
             views.append(str(p.name))
@@ -573,6 +574,7 @@ def main(argv=None):
     p.add_argument("--crop0", type=int, default=512, help="crop at scale 0, px")
     p.add_argument("--crops0", type=int, default=4, help="scale-0 grey crops per boundary")
     p.add_argument("--view-planes", type=int, default=100, help="planes at --scale either side in the views")
+    p.add_argument("--old-label", default="old (first delivery)", help="the earlier volume's name in the views")
     args = p.parse_args(argv)
     if args.command != "info" and not args.out:
         p.error("--out is needed")

@@ -16,17 +16,23 @@ Per boundary (a slice z, the first after it) at --scale (default 3: 64 nm, each 
 - per box, the step in tissue grey bands (--bands, by the pixel's median grey) and a line step = c + g (grey -
   150) fitted over the bands: c is the step at the neuropil's grey, g the part that grows with the distance from
   it (a gain about 150);
-- the same at a control place --control-offset slices before each boundary, where nothing changes: the spread of
-  the measure from the content alone.
+- the same at a control place --control-offset slices before each boundary (repeatable; negative: after it), where
+  nothing changes: the spread of the measure from the content alone.
+
+With --second NAME=VOLUME (another render of the same slices on the same canvas, e.g. a test slab; its z = the
+volume's z + --second-dz), the second volume is measured on the same pixels: the classes come from the first volume
+(and need data in both), the planes are the second's holding the same slices, the same number either side.
 
   python neuropil_split.py --config CONFIG --volume NAME [--output-dir DIR] --boundary Z [...] [--xz Z:Y ...]
-                           --out DIR
+                           [--label L] [--second NAME=VOLUME --second-dz DZ] --out DIR
 
 NAME: the volume's folder in the config's output_dir (its render plan is work/render/<stem>). --xz Z:Y: an x-z view
 through scale-0 row Y around boundary Z with the neuropil mask outlined (Y 'auto': the row with the most neuropil
-in the measured mask). Writes DIR/boxes.csv (every box), summary.csv, neuropil_split.json, overlay_z<Z>.png (the
-classes on the plane at the boundary), maps.png, neuropil_vs_other.png, bands.png and the x-z views. Read-only:
-nothing is written to the volume or the dataset's work folder.
+in the measured mask). Writes DIR/boxes.csv (every box; column volume: --label or the second's NAME),
+summary.csv, neuropil_split.json, overlay_z<Z>.png (the classes on the plane at the boundary), maps.png,
+neuropil_vs_other.png, bands.png and the x-z views; with --second also <NAME>_maps.png (etc.) and
+second_vs_first.csv (per place and class, the two volumes' steps on the boxes both have). Read-only: nothing is
+written to the volumes or the dataset's work folder.
 """
 import argparse
 import json
@@ -156,19 +162,38 @@ class NeuropilMask:
 
 
 # ---------------------------------------------------------------- one place
-def measure_place(vol, nm, zb, args, kind, nz0):
+def same_count(fb, fa, sb, sa):
+    """The planes either side kept in both volumes: the same number in each, those nearest the boundary."""
+    nb, na = min(len(fb), len(sb)), min(len(fa), len(sa))
+    return fb[len(fb) - nb:], fa[:na], sb[len(sb) - nb:], sa[:na]
+
+
+def measure_place(vol, nm, zb, args, kind, nz0, boundary=None, second=None):
+    """Steps at place zb (the first slice after it) in vol and, with second (name, volume, dz: its z minus vol's),
+    in the second volume on the same pixels; one table per volume (column volume), info, and the first's median
+    plane, classes and neuropil mask in any slice."""
     S, grid, f = args.scale, args.grid, 2 ** args.scale
     nz, ny, nx = vol.shape(S)
     by, bx = ny // grid, nx // grid
     Y, X = by * grid, bx * grid
     fb, fa = plane_range(zb, 0, 0, f, args.half)
     fb, fa = [p for p in fb if 0 <= p < nz], [p for p in fa if 0 <= p < nz]
+    if second:
+        nzs = second[1].shape(S)[0]
+        sb, sa = plane_range(zb, second[2], second[2], f, args.half)
+        fb, fa, sb, sa = same_count(fb, fa, [p for p in sb if 0 <= p < nzs], [p for p in sa if 0 <= p < nzs])
     if len(fb) < max(1, args.half // 2) or len(fa) < max(1, args.half // 2):
         raise SystemExit(f"z {zb}: too few planes ({len(fb)} before, {len(fa)} after)")
     nb = len(fb)
     F = np.concatenate([read_box(vol, S, fb[0], fb[-1] + 1, 0, Y, 0, X), read_box(vol, S, fa[0], fa[-1] + 1, 0, Y, 0, X)])
     med = np.median(F, axis=0)
     data = (F > 0).all(axis=0)
+    images = [(args.label, F)]
+    if second:
+        G = np.concatenate([read_box(second[1], S, sb[0], sb[-1] + 1, 0, Y, 0, X),
+                            read_box(second[1], S, sa[0], sa[-1] + 1, 0, Y, 0, X)])
+        data &= (G > 0).all(axis=0)
+        images.append((second[0], G))
     placed = [nm.place(min(p * f + f // 2, nz0 - 1), f, Y, X) for p in fb + fa]
     np_all = np.logical_and.reduce([p[0] for p in placed])
     np_any = np.logical_or.reduce([p[0] for p in placed])
@@ -176,21 +201,25 @@ def measure_place(vol, nm, zb, args, kind, nz0):
     masks = class_masks(med, data, np_all, np_any, cov, args.buffer_px)
     box_px = by * bx
     boxes = [f"{gy}-{gx}" for gy in range(grid) for gx in range(grid)]
-    tab = pd.DataFrame({"boundary": zb if kind == "boundary" else zb + args.control_offset, "kind": kind, "z": zb,
-                        "box": boxes, "y": [int((gy + 0.5) * by * f) for gy in range(grid) for _ in range(grid)],
-                        "x": [int((gx + 0.5) * bx * f) for _ in range(grid) for gx in range(grid)]})
-    for k in CLASSES:
-        s, lev, n = box_steps(F, nb, masks[k], grid, args.min_frac * box_px)
-        tab[f"n_{k}"], tab[f"step_{k}"], tab[f"level_{k}"] = n, s, lev
-    edges = args.bands
-    bl, bs = [], []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        m = masks["tissue"] & (med >= lo) & (med < hi)
-        s, lev, n = box_steps(F, nb, m, grid, args.band_min_frac * box_px)
-        tab[f"n_band{lo}-{hi}"], tab[f"step_band{lo}-{hi}"], tab[f"level_band{lo}-{hi}"] = n, s, lev
-        bl.append(lev)
-        bs.append(s)
-    tab["gain_c"], tab["gain_g"] = gain_fit(np.array(bl), np.array(bs))
+    tabs = []
+    for name, V in images:
+        tab = pd.DataFrame({"volume": name, "boundary": zb if boundary is None else boundary, "kind": kind,
+                            "z": zb, "box": boxes,
+                            "y": [int((gy + 0.5) * by * f) for gy in range(grid) for _ in range(grid)],
+                            "x": [int((gx + 0.5) * bx * f) for _ in range(grid) for gx in range(grid)]})
+        for k in CLASSES:
+            s, lev, n = box_steps(V, nb, masks[k], grid, args.min_frac * box_px)
+            tab[f"n_{k}"], tab[f"step_{k}"], tab[f"level_{k}"] = n, s, lev
+        edges = args.bands
+        bl, bs = [], []
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            m = masks["tissue"] & (med >= lo) & (med < hi)
+            s, lev, n = box_steps(V, nb, m, grid, args.band_min_frac * box_px)
+            tab[f"n_band{lo}-{hi}"], tab[f"step_band{lo}-{hi}"], tab[f"level_band{lo}-{hi}"] = n, s, lev
+            bl.append(lev)
+            bs.append(s)
+        tab["gain_c"], tab["gain_g"] = gain_fit(np.array(bl), np.array(bs))
+        tabs.append(tab)
     info = {"z": zb, "kind": kind, "planes_before": [fb[0], fb[-1]], "planes_after": [fa[0], fa[-1]],
             "mask_slices": [p[2] for p in placed],
             "pixels": {k: int(m.sum()) for k, m in masks.items()},
@@ -198,7 +227,36 @@ def measure_place(vol, nm, zb, args, kind, nz0):
             "other_share_of_tissue": round(float(masks["other"].sum() / max(masks["tissue"].sum(), 1)), 3),
             "mask_disagreement_share_of_tissue": round(float((masks["tissue"] & np_any & ~np_all).sum()
                                                              / max(masks["tissue"].sum(), 1)), 3)}
-    return tab, info, med, masks, np_any
+    if second:
+        info["second_planes_before"], info["second_planes_after"] = [sb[0], sb[-1]], [sa[0], sa[-1]]
+    return pd.concat(tabs, ignore_index=True), info, med, masks, np_any
+
+
+def second_vs_first(tab, first, second):
+    """Per place and class: both volumes' steps on the boxes both have (median |step|, signed median, p95 |step|),
+    and how the second's box steps follow the first's."""
+    rows = []
+    key = ["boundary", "kind", "z", "box"]
+    a = tab[tab["volume"] == first].set_index(key)
+    b = tab[tab["volume"] == second].set_index(key)
+    for (zb, kind, z), _ in a.groupby(level=["boundary", "kind", "z"], sort=True):
+        for k in CLASSES:
+            sa = a.loc[(zb, kind, z), f"step_{k}"]
+            sb = b.loc[(zb, kind, z), f"step_{k}"].reindex(sa.index)
+            ok = sa.notna() & sb.notna()
+            x, y = sa[ok].to_numpy(), sb[ok].to_numpy()
+            rec = {"boundary": zb, "kind": kind, "z": z, "class": k, "boxes": int(ok.sum())}
+            if ok.sum():
+                for name, v in ((first, x), (second, y)):
+                    rec[f"{name}_median_abs"] = round(float(np.median(np.abs(v))), 2)
+                    rec[f"{name}_median"] = round(float(np.median(v)), 2)
+                    rec[f"{name}_p95_abs"] = round(float(np.percentile(np.abs(v), 95)), 2)
+                    rec[f"{name}_max_abs"] = round(float(np.abs(v).max()), 2)
+            if ok.sum() > 3:
+                rec["corr"] = round(float(np.corrcoef(x, y)[0, 1]), 3)
+                rec["slope_second_on_first"] = round(float(np.polyfit(x, y, 1)[0]), 3)
+            rows.append(rec)
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------- figures
@@ -257,7 +315,7 @@ def xz_view(vol, nm, args, zb, y, nz0, path, label):
             "png": path.name}
 
 
-def figures(tab, grid, out):
+def figures(tab, grid, out, prefix=""):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -282,7 +340,7 @@ def figures(tab, grid, out):
     fig.colorbar(im, ax=axes, shrink=0.4, label="step, greys (after minus before)")
     fig.suptitle(f"Step per box ({grid} x {grid} grid of the stored plane; grey: too few pixels of the class)",
                  fontsize=10)
-    fig.savefig(out / "maps.png", dpi=100)
+    fig.savefig(out / f"{prefix}maps.png", dpi=100)
     plt.close(fig)
 
     n = len(zs)
@@ -301,7 +359,7 @@ def figures(tab, grid, out):
     for ax in axes.ravel()[n:]:
         ax.axis("off")
     fig.suptitle("Per box: other tissue's step against the neuropil's (greys; line: equal)", fontsize=10)
-    fig.savefig(out / "neuropil_vs_other.png", dpi=100)
+    fig.savefig(out / f"{prefix}neuropil_vs_other.png", dpi=100)
     plt.close(fig)
 
     bands = [c[len("step_band"):] for c in t.columns if c.startswith("step_band")]
@@ -333,23 +391,24 @@ def figures(tab, grid, out):
         ax.axis("off")
     fig.suptitle("Per box: tissue steps by grey band against the band holding the neuropil's grey (an offset puts "
                  "every band on the line; a gain about 150 spreads them to either side)", fontsize=9)
-    fig.savefig(out / "bands.png", dpi=100)
+    fig.savefig(out / f"{prefix}bands.png", dpi=100)
     plt.close(fig)
 
 
 # ---------------------------------------------------------------- summary
 def summarise(tab):
     rows = []
-    for (zb, kind), d in tab.groupby(["boundary", "kind"], sort=True):
+    for (vname, zb, kind), d in tab.groupby(["volume", "boundary", "kind"], sort=True):
         for k in CLASSES:
-            rows.append({"boundary": zb, "kind": kind, "series": k, **describe(d[f"step_{k}"]),
+            rows.append({"volume": vname, "boundary": zb, "kind": kind, "series": k, **describe(d[f"step_{k}"]),
                          "level": round(float(d[f"level_{k}"].median()), 1) if d[f"level_{k}"].notna().any() else None})
         for c in [c for c in d.columns if c.startswith("step_band")]:
-            rows.append({"boundary": zb, "kind": kind, "series": c[len("step_"):], **describe(d[c]),
+            rows.append({"volume": vname, "boundary": zb, "kind": kind, "series": c[len("step_"):], **describe(d[c]),
                          "level": round(float(d["level_" + c[len("step_"):]].median()), 1)
                          if d["level_" + c[len("step_"):]].notna().any() else None})
         a, b = d["step_neuropil"].to_numpy(), d["step_other"].to_numpy()
-        rows.append({"boundary": zb, "kind": kind, "series": "other vs neuropil, same boxes", **paired(a, b)})
+        rows.append({"volume": vname, "boundary": zb, "kind": kind, "series": "other vs neuropil, same boxes",
+                     **paired(a, b)})
         ok = np.isfinite(a) & np.isfinite(b) & d["gain_g"].notna().to_numpy()
         pred = (d["gain_g"] * (d["level_other"] - d["level_neuropil"])).to_numpy()
         g, c = d["gain_g"].dropna(), d["gain_c"].dropna()
@@ -357,7 +416,8 @@ def summarise(tab):
         # boxes differ in how large their step is: if each box's step were k (grey - x0), g = c / (150 - x0); x0 from
         # the slope of g on c over the boxes (through 0), and how closely g follows c
         s = float((cg["gain_c"] * cg["gain_g"]).sum() / max((cg["gain_c"] ** 2).sum(), 1e-12)) if len(cg) else 0.0
-        rec = {"boundary": zb, "kind": kind, "series": "gain fit over grey bands", "boxes": int(g.size),
+        rec = {"volume": vname, "boundary": zb, "kind": kind, "series": "gain fit over grey bands",
+               "boxes": int(g.size),
                "corr_c_g": round(float(np.corrcoef(cg["gain_c"], cg["gain_g"])[0, 1]), 3) if len(cg) > 3 else None,
                "pivot_grey": round(PIVOT - 1.0 / s, 0) if s else None,
                "c_median": round(float(c.median()), 2) if c.size else None,
@@ -391,16 +451,28 @@ def main(argv=None):
     p.add_argument("--band-min-frac", type=float, default=0.05)
     p.add_argument("--bands", type=lambda s: [int(v) for v in s.split(",")], default=[60, 120, 140, 160, 175, 196],
                    help="grey band edges (each band lo <= grey < hi)")
-    p.add_argument("--control-offset", type=int, default=160, help="slices before each boundary for its control")
+    p.add_argument("--control-offset", type=int, action="append", help="slices before each boundary for a control "
+                   "(repeatable; negative: after it; default 160)")
     p.add_argument("--view-planes", type=int, default=100)
     p.add_argument("--no-overlay", action="store_true", help="no overlay_z<Z>.png (e.g. a second run on a finer grid)")
+    p.add_argument("--label", default="volume", help="the --volume's name in the tables")
+    p.add_argument("--second", metavar="NAME=VOLUME", help="another render of the same slices on the same canvas (an "
+                   "OME-Zarr path), measured on the same pixels")
+    p.add_argument("--second-dz", type=int, default=0, help="the second volume's z minus the --volume's")
     args = p.parse_args(argv)
+    args.control_offset = args.control_offset or [160]
     from pipeline.config import load_config
     from volume_compare import Volume
     cfg = load_config(args.config, output_dir=args.output_dir)
     nm = NeuropilMask(cfg, args.volume)
     vol = Volume(Path(cfg["output_dir"]) / args.volume)
     nz0 = vol.shape(0)[0]
+    second = None
+    if args.second:
+        sname, _, spath = args.second.partition("=")
+        if not sname or not spath or sname == args.label:
+            p.error(f"--second {args.second!r}: expected NAME=VOLUME with a NAME other than --label")
+        second = (sname, Volume(spath), args.second_dz)
     voxel = float(nm.ds.meta["voxel_nm"][1])
     args.buffer_px = args.buffer_um * 1000.0 / (voxel * 2 ** args.scale)
     out = Path(args.out)
@@ -411,8 +483,10 @@ def main(argv=None):
         views.setdefault(int(z), []).append(y)
     tabs, infos, xz = [], [], []
     for zb in sorted(args.boundary):
-        for kind, z in (("boundary", zb), ("control", zb - args.control_offset)):
-            tab, info, med, masks, np_any = measure_place(vol, nm, z, args, kind, nz0)
+        places = [("boundary", zb)] + [("control" if len(args.control_offset) == 1 else f"control {-o:+d}", zb - o)
+                                       for o in args.control_offset]
+        for kind, z in places:
+            tab, info, med, masks, np_any = measure_place(vol, nm, z, args, kind, nz0, zb, second)
             tabs.append(tab)
             infos.append(info)
             print(json.dumps(info), flush=True)
@@ -437,11 +511,18 @@ def main(argv=None):
     with pd.option_context("display.width", 250, "display.max_columns", 30):
         print(summ.to_string(index=False), flush=True)
     (out / "neuropil_split.json").write_text(json.dumps(
-        {"volume": args.volume, "scale": args.scale, "grid": args.grid, "half": args.half,
+        {"volume": args.volume, "label": args.label, "second": args.second, "second_dz": args.second_dz,
+         "scale": args.scale, "grid": args.grid, "half": args.half,
          "buffer_um": args.buffer_um, "buffer_px": args.buffer_px, "min_frac": args.min_frac,
          "band_min_frac": args.band_min_frac, "bands": args.bands, "control_offset": args.control_offset,
          "ranges": RANGES, "pivot": PIVOT, "places": infos, "views": xz}, indent=1, default=float))
-    figures(tab, args.grid, out)
+    figures(tab[tab["volume"] == args.label], args.grid, out)
+    if second:
+        figures(tab[tab["volume"] == second[0]], args.grid, out, prefix=f"{second[0]}_")
+        cmp = second_vs_first(tab, args.label, second[0])
+        cmp.to_csv(out / "second_vs_first.csv", index=False)
+        with pd.option_context("display.width", 250, "display.max_columns", 30):
+            print(cmp.to_string(index=False), flush=True)
     print(f"wrote {out}", flush=True)
 
 

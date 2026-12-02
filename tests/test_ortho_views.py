@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import ortho_views as ov  # noqa: E402
@@ -65,3 +66,25 @@ def test_one_png_per_view_with_volumes_stacked(tmp_path):
     assert (xz[-6:] == 128).all()                            # 150 in the middle of the stretch 140-160
     assert (tmp_path / "out" / "ortho_z3_y20_x20_xy.png").exists()
     assert (tmp_path / "out" / "ortho_z3_y20_x20_yz.png").exists()
+
+
+def test_z_offset_shows_a_slab_at_its_own_slices(tmp_path):
+    full = np.random.default_rng(2).integers(1, 256, (20, 40, 40), dtype=np.uint8)
+    _volume(tmp_path / "full.ome.zarr", full)
+    _volume(tmp_path / "slab.ome.zarr", full[6:14])          # slices 6-13 of the full volume, as its planes 0-7
+    spec = {"volumes": [{"label": "full", "source": str(tmp_path / "full.ome.zarr")},
+                        {"label": "slab", "source": str(tmp_path / "slab.ome.zarr"), "z_offset": 6}],
+            "points": [[9, 20, 20]], "size": 16, "z_range": [7, 12]}
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    ov.main([str(tmp_path / "spec.json"), str(tmp_path / "out")])
+    h = ov.BAR + 5 + ov.GAP
+    for view, want in (("xz", full[7:12, 20, 12:28]), ("yz", full[7:12, 12:28, 20])):
+        img = cv2.imread(str(tmp_path / "out" / f"ortho_z9_y20_x20_{view}.png"), cv2.IMREAD_GRAYSCALE)
+        np.testing.assert_array_equal(img[ov.BAR:ov.BAR + 5], want)          # the full volume's rows
+        np.testing.assert_array_equal(img[h + ov.BAR:h + ov.BAR + 5], want)  # the slab's: the same slices
+    xy = cv2.imread(str(tmp_path / "out" / "ortho_z9_y20_x20_xy.png"), cv2.IMREAD_GRAYSCALE)
+    np.testing.assert_array_equal(xy[ov.BAR + 16 + ov.GAP + ov.BAR:], full[9, 12:28, 12:28])
+    spec["points"] = [[15, 20, 20]]                            # outside the slab's slices
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    with pytest.raises(SystemExit):
+        ov.main([str(tmp_path / "spec.json"), str(tmp_path / "out2")])

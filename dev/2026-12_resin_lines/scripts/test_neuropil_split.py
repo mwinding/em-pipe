@@ -67,6 +67,56 @@ def test_step_in_its_class_and_gain_fit():
     assert np.allclose(c[4:8], 0, atol=0.4) and np.allclose(g[4:8], 0.1, atol=0.01)    # row 1: gain about 150
 
 
+class _Mask:
+    """A neuropil mask placed in the plane: the right half, scored tissue everywhere."""
+
+    def place(self, z, f, h, w, y0=0):
+        npm = np.zeros((h, w), bool)
+        npm[:, w // 2:] = True
+        return npm, np.ones((h, w), bool), z
+
+
+def test_second_volume_on_the_same_pixels(tmp_path):
+    """A slab of the full volume's slices 10-33 (its z = full z - 10) without the full volume's step at z 20: the
+    step is found in the full volume and not in the slab, on the same boxes; data missing in the slab is left out
+    of both; the control finds nothing in either."""
+    from types import SimpleNamespace
+    from pipeline import omezarr
+    from volume_compare import Volume
+    rng = np.random.default_rng(4)
+    base = rng.uniform(70, 190, size=(N, N))
+    base[:, :8] = 230
+    full = np.repeat(base[None], 40, axis=0) + rng.normal(0, 1, size=(40, N, N))
+    slab = full[10:34].copy()
+    full[20:, :, :64] += 6                                  # the step: left half, from z 20, in the full volume only
+    full, slab = (np.clip(np.rint(d), 1, 254).astype(np.uint8) for d in (full, slab))
+    slab[:, :B, :B] = 0                                     # no data in the slab's box 0-0
+    for name, d in (("full", full), ("slab", slab)):
+        omezarr.create(tmp_path / f"{name}.ome.zarr", d.shape, (8.0, 8.0, 8.0), num_scales=1, chunk=(8, 64, 64),
+                       shard=(8, 128, 128))
+        omezarr.open_scale(tmp_path / f"{name}.ome.zarr", 0)[...].write(d).result()
+    args = SimpleNamespace(scale=0, grid=G, half=4, min_frac=0.1, band_min_frac=0.05,
+                           bands=[60, 120, 140, 160, 175, 196], buffer_px=2, label="final")
+    second = ("slab", Volume(tmp_path / "slab.ome.zarr"), -10)
+    tab, info, *_ = ns.measure_place(Volume(tmp_path / "full.ome.zarr"), _Mask(), 20, args, "boundary", 40, 20, second)
+    assert info["planes_before"] == [16, 19] and info["second_planes_before"] == [6, 9]
+    f, s = (tab[tab["volume"] == v].set_index("box") for v in ("final", "slab"))
+    assert np.isnan(f.loc["0-0", "step_tissue"]) and np.isnan(s.loc["0-0", "step_tissue"])   # not in the slab: neither
+    assert np.allclose(f.loc[["0-1", "1-0", "1-1"], "step_other"], 6, atol=0.3)
+    assert np.allclose(s[["step_other", "step_resin"]].dropna(), 0, atol=0.3)
+    assert np.allclose(f.loc[["0-2", "0-3"], "step_neuropil"], 0, atol=0.3)
+    cmp = ns.second_vs_first(tab, "final", "slab").set_index("class")
+    assert cmp.loc["other", "final_median_abs"] > 5.5 and cmp.loc["other", "slab_median_abs"] < 0.3
+    tab, info, *_ = ns.measure_place(Volume(tmp_path / "full.ome.zarr"), _Mask(), 30, args, "control -10", 40, 20,
+                                     second)
+    assert info["second_planes_after"] == [20, 23] and tab["boundary"].eq(20).all()
+    assert np.allclose(tab["step_tissue"].dropna(), 0, atol=0.3)
+
+
+def test_same_count_keeps_the_planes_nearest_the_boundary():
+    assert ns.same_count([1, 2, 3, 4], [5, 6, 7, 8], [3, 4], [5, 6, 7]) == ([3, 4], [5, 6, 7], [3, 4], [5, 6, 7])
+
+
 def test_paired():
     rng = np.random.default_rng(2)
     a = rng.normal(0, 5, 200)

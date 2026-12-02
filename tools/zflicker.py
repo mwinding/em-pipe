@@ -2,7 +2,8 @@
 the raw tiles and display windows behind it.
 
     python tools/zflicker.py --out DIR [--config C] [--scale 3] [--grid 6] [--box-px N] [--window 9]
-                             [--grey-range NAME:LO:HI ...] [--min-frac 0.5] [NAME=VOLUME ...]
+                             [--grey-range NAME:LO:HI ...] [--min-frac 0.5] [--z-range NAME=Z0:Z1 ...]
+                             [NAME=VOLUME ...]
 
 Rendered volumes: per plane, the mean grey of each box of a grid x grid split of the plane at the given
 scale (pixels > 0 only; boxes less than half covered are left out). Tissue changes slowly over z and
@@ -76,10 +77,11 @@ def _sums(a, axes, ranges):
     return out
 
 
-def box_means(path, scale, grid, box_px=None, ranges=None, min_frac=0.5):
+def box_means(path, scale, grid, box_px=None, ranges=None, min_frac=0.5, z_range=None):
     """DataFrame (z, box, value): mean grey of pixels > 0 per grid box and plane (with box_px, of a box_px
     square at the centre of each grid cell instead of the whole cell). A box counts in a plane when at least
-    min_frac of it holds such pixels.
+    min_frac of it holds such pixels. z_range (z0, z1): only the planes z0-z1 (inclusive, at this scale; z keeps
+    the volume's numbering).
 
     With ranges [(name, lo, hi), ...]: {name: DataFrame} instead, each the mean of the pixels with greys lo-hi
     only (and min_frac of the box in that range), e.g. plain resin and tissue measured apart, from one read."""
@@ -88,6 +90,7 @@ def box_means(path, scale, grid, box_px=None, ranges=None, min_frac=0.5):
     ranges = list(ranges) if named else [("all", 1, 255)]
     arr = omezarr.open_scale(path, scale)
     nz, ny, nx = (int(v) for v in arr.shape)
+    za, zb = (max(0, int(z_range[0])), min(nz, int(z_range[1]) + 1)) if z_range else (0, nz)
     by, bx = ny // grid, nx // grid
     rows = {name: [] for name, _, _ in ranges}
     if box_px:
@@ -95,21 +98,22 @@ def box_means(path, scale, grid, box_px=None, ranges=None, min_frac=0.5):
         for gy in range(grid):
             for gx in range(grid):
                 y0, x0 = gy * by + (by - b) // 2, gx * bx + (bx - b) // 2
-                col = arr[:, y0:y0 + b, x0:x0 + b].read().result()
+                col = arr[za:zb, y0:y0 + b, x0:x0 + b].read().result()
                 for name, (n, s) in _sums(col, (1, 2), ranges).items():
-                    rows[name] += [(z, f"{gy}-{gx}", s[z] / n[z]) for z in range(nz)
-                                   if n[z] > 0 and n[z] >= min_frac * b * b]
+                    rows[name] += [(za + i, f"{gy}-{gx}", s[i] / n[i]) for i in range(zb - za)
+                                   if n[i] > 0 and n[i] >= min_frac * b * b]
                 print(f"  {Path(path).name}: box {gy}-{gx} of {grid}x{grid}", flush=True)
     else:
         depth = int(arr.chunk_layout.read_chunk.shape[0] or 64)
-        for z0 in range(0, nz, depth):
-            slab = arr[z0:min(z0 + depth, nz), :by * grid, :bx * grid].read().result()
+        for c0 in range(za - za % depth, zb, depth):          # whole chunks along z
+            z0, z1 = max(c0, za), min(c0 + depth, zb)
+            slab = arr[z0:z1, :by * grid, :bx * grid].read().result()
             for i, plane in enumerate(slab):
                 for name, (n, s) in _sums(plane.reshape(grid, by, grid, bx), (1, 3), ranges).items():
                     for (gy, gx), cnt in np.ndenumerate(n):
                         if cnt > 0 and cnt >= min_frac * by * bx:
                             rows[name].append((z0 + i, f"{gy}-{gx}", s[gy, gx] / cnt))
-            print(f"  {Path(path).name}: planes {z0}-{min(z0 + depth, nz) - 1} of {nz}", flush=True)
+            print(f"  {Path(path).name}: planes {z0}-{z1 - 1} of {nz}", flush=True)
     frames = {name: pd.DataFrame(r, columns=["z", "box", "value"]) for name, r in rows.items()}
     return frames if named else frames["all"]
 
@@ -189,7 +193,23 @@ def main(argv=None):
                    "several ranges read in one pass, e.g. --grey-range resin:205:254 --grey-range tissue:40:190")
     p.add_argument("--min-frac", type=float, default=0.5, help="a box counts in a plane when at least this share of "
                    "it holds data (or, with --grey-range, greys in the range)")
+    p.add_argument("--z-range", action="append", default=[], metavar="NAME=Z0:Z1",
+                   help="read only planes Z0-Z1 (inclusive, at --scale) of volume NAME, e.g. the slices of a test "
+                   "slab in the full volume (repeatable)")
     args = p.parse_args(argv)
+    z_ranges = {}
+    for spec in args.z_range:
+        name, _, rng = spec.rpartition("=")
+        try:
+            z0, z1 = (int(v) for v in rng.split(":"))
+        except ValueError:
+            p.error(f"expected NAME=Z0:Z1, got {spec!r}")
+        if not name or z1 < z0:
+            p.error(f"--z-range {spec!r}: no name, or Z1 before Z0")
+        z_ranges[name] = (z0, z1)
+    unknown = sorted(set(z_ranges) - {s.partition("=")[0] for s in args.volumes})
+    if unknown:
+        p.error(f"--z-range for a volume not given: {unknown}")
     if not args.volumes and not args.config:
         p.error("give at least one NAME=VOLUME, or --config")
     try:
@@ -205,7 +225,7 @@ def main(argv=None):
         name, _, path = spec.partition("=")
         if not path:
             sys.exit(f"expected NAME=VOLUME, got {spec!r}")
-        got = box_means(path, args.scale, args.grid, args.box_px, ranges, args.min_frac)
+        got = box_means(path, args.scale, args.grid, args.box_px, ranges, args.min_frac, z_ranges.get(name))
         series += [(f"{name} {r}", got[r]) for r, _, _ in ranges] if ranges else [(name, got)]
     results, frames, summary = [], [], {"scale": args.scale, "grid": args.grid, "window": args.window, "series": {}}
     if ranges:

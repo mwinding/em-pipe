@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import zflicker  # noqa: E402
@@ -76,6 +77,29 @@ def test_grey_ranges_measure_resin_and_tissue_apart(tmp_path):
     assert set(s["series"]) == {"V resin", "V tissue"} and s["grey_ranges"]["resin"] == [200, 254]
     assert s["series"]["V resin"]["largest_common"][0][0] in (14, 15)          # the step, against its running mean
     assert s["series"]["V tissue"]["flicker_total_sd"] == 0
+
+
+def test_z_range_reads_only_those_planes(tmp_path):
+    """--z-range: the same planes of a full volume as a slab holds, numbered as the volume's own; both reading
+    paths (whole planes in chunks along z, and the centred squares), a range across chunk edges."""
+    rng = np.random.default_rng(3)
+    data = rng.integers(60, 200, (20, 32, 32)).astype(np.uint8)    # chunks of 4 along z (shards of 8)
+    _volume(tmp_path / "full.ome.zarr", data)
+    _volume(tmp_path / "slab.ome.zarr", data[5:15])
+    for box_px in (None, 8):
+        full = zflicker.box_means(tmp_path / "full.ome.zarr", 0, 2, box_px=box_px, z_range=(5, 14))
+        slab = zflicker.box_means(tmp_path / "slab.ome.zarr", 0, 2, box_px=box_px)
+        assert sorted(full["z"].unique()) == list(range(5, 15)) and len(full) == len(slab) == 40
+        a = full.set_index(["z", "box"])["value"].sort_index()
+        b = slab.assign(z=slab["z"] + 5).set_index(["z", "box"])["value"].sort_index()
+        pd.testing.assert_series_equal(a, b)
+    zflicker.main(["--out", str(tmp_path / "out"), "--scale", "0", "--grid", "2", "--z-range", "F=5:14",
+                   f"F={tmp_path / 'full.ome.zarr'}", f"S={tmp_path / 'slab.ome.zarr'}"])
+    s = json.loads((tmp_path / "out" / "zflicker.json").read_text())["series"]
+    assert s["F"]["planes"] == s["S"]["planes"] == 10 and s["F"]["flicker_total_sd"] == s["S"]["flicker_total_sd"]
+    for bad in ("X=1:2", "F=5", "F=9:5"):
+        with pytest.raises(SystemExit):
+            zflicker.main(["--out", str(tmp_path / "o2"), "--z-range", bad, f"F={tmp_path / 'full.ome.zarr'}"])
 
 
 def test_parse_range_rejects_bad_ranges():
