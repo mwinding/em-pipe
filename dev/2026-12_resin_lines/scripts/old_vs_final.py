@@ -181,27 +181,32 @@ def align_one(fin, old, zr, guess_dz, args):
             qs.append({"y": yq * fs, "x": xq * fs, "residual_dy": qy_, "residual_dx": qx_,
                        "ncc": round(ncc(hq, ho, mq & mo), 3)})
     rec["quadrants_scale_s_px"] = qs
-    # 3. scale 0: slice and pixel, a crop at the centre of the tissue crop
+    # 3. scale 0: slice and pixel, a crop at the centre of the tissue crop. Each slice within +-Z is registered on
+    # its own (by phase correlation, within +-mg px of the scale-S offset) before it is scored: at 8 nm neighbouring
+    # slices hardly correlate, and an x-y offset taken from a wrong slice can be wrong by a few px, enough for the
+    # right slice to score low as well.
     c0, Z = args.crop0, args.z_search0
+    mg = max(2 * fs, 8)
     Y0, X0 = cy * fs - c0 // 2, cx * fs - c0 // 2
     A = read_box(fin, 0, zr, zr + 1, Y0, Y0 + c0, X0, X0 + c0)[0]
     hA, mA = highpass(A, 2)
     dy0, dx0 = oy * fs, ox * fs
-    B = read_box(old, 0, zr + dz_s, zr + dz_s + 1, Y0 + dy0, Y0 + dy0 + c0, X0 + dx0, X0 + dx0 + c0)[0]
-    ry, rx, _ = phase_offset(hA, highpass(B, 2)[0], hann=True)
-    dy0, dx0 = dy0 + ry, dx0 + rx
-    Bs = read_box(old, 0, zr + dz_s - Z, zr + dz_s + Z + 1, Y0 + dy0, Y0 + dy0 + c0, X0 + dx0, X0 + dx0 + c0)
-    s0 = []
+    Bs = read_box(old, 0, zr + dz_s - Z, zr + dz_s + Z + 1, Y0 + dy0 - mg, Y0 + dy0 + c0 + mg,
+                  X0 + dx0 - mg, X0 + dx0 + c0 + mg)
+    s0, shifts = [], []
     for o in Bs:
         ho, mo = highpass(o, 2)
-        s0.append(ncc(hA, ho, mA & mo))
+        ry, rx, _ = phase_offset(hA, ho[mg:mg + c0, mg:mg + c0], hann=True)
+        ry, rx = int(np.clip(ry, -mg, mg)), int(np.clip(rx, -mg, mg))
+        cut = (slice(mg + ry, mg + ry + c0), slice(mg + rx, mg + rx + c0))
+        s0.append(ncc(hA, ho[cut], mA & mo[cut]))
+        shifts.append((ry, rx))
     s0 = np.array(s0)
     j = int(np.nanargmax(s0))
     if j in (0, len(s0) - 1):
         print(f"  z {zr}: best old slice at the edge of the scale-0 search (+-{Z}): widen --z-search0", flush=True)
-    ry, rx, _ = phase_offset(hA, highpass(Bs[j], 2)[0], hann=True)
     dz0 = dz_s - Z + j
-    dy0, dx0 = dy0 + ry, dx0 + rx
+    dy0, dx0 = dy0 + shifts[j][0], dx0 + shifts[j][1]
     hb_, mb_ = highpass(read_box(old, 0, zr + dz0, zr + dz0 + 1, Y0 + dy0, Y0 + dy0 + c0,
                                  X0 + dx0, X0 + dx0 + c0)[0], 2)
     second = np.sort(s0[np.isfinite(s0)])[-2] if np.isfinite(s0).sum() > 1 else float("nan")
