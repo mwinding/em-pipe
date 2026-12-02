@@ -265,6 +265,8 @@ def figures(tab, grid, out):
     zs = sorted(t["boundary"].unique())
     cols = [("step_neuropil", "neuropil"), ("step_other", "other tissue"), ("diff", "other minus neuropil"),
             ("step_resin", "resin")]
+    cmap = matplotlib.colormaps["RdBu_r"].copy()
+    cmap.set_bad("#cfcfcf")
     fig, axes = plt.subplots(len(zs), 4, figsize=(11, 2.8 * len(zs) + 0.6), layout="constrained", squeeze=False)
     for axr, zb in zip(axes, zs):
         d = t[t["boundary"] == zb].assign(diff=lambda d: d["step_other"] - d["step_neuropil"])
@@ -273,7 +275,7 @@ def figures(tab, grid, out):
             for r in d.itertuples():
                 gy, gx = (int(v) for v in r.box.split("-"))
                 m[gy, gx] = getattr(r, c)
-            im = ax.imshow(m, cmap="RdBu_r", vmin=-20, vmax=20, interpolation="nearest")
+            im = ax.imshow(m, cmap=cmap, vmin=-20, vmax=20, interpolation="nearest")
             ax.set_title(f"z {zb}: {name}", fontsize=9, loc="left")
             ax.set_xticks([])
             ax.set_yticks([])

@@ -12,6 +12,7 @@ volume.
 | `scripts/resin_steps.py` | from a `tools/zflicker.py --grey-range resin:... --grey-range tissue:...` run: each box's tile (from the render plan), steps at every plane boundary and at seams, layout changes and day-file changes, the window-or-raw split of the resin-minus-tissue difference, drift within segments and within tiles, maps |
 | `scripts/raw_resin_contrast.py` | the bright end of each raw tile against its tissue, from the preview statistics |
 | `scripts/old_vs_final.py` | the same steps in an earlier render (the first delivery) against the final, on the same pixels; `test_old_vs_final.py` checks it on synthetic volumes |
+| `scripts/neuropil_split.py` | the steps at boundaries in the neuropil against the other tissue, on one set of pixels per boundary, by grey band, with a control place; `test_neuropil_split.py` checks the measuring parts on synthetic planes |
 
 The tools used: `tools/zflicker.py --grey-range` (resin and tissue measured apart), `tools/ortho_views.py` with
 `scale` and `stretch` (views with plain resin stretched), `tools/view_link.py --contrast` (a link with a
@@ -122,3 +123,83 @@ python dev/2026-12_resin_lines/scripts/old_vs_final.py align|measure --final <vo
   part near 15057: it did not hide the layout steps.
 - Views (`z<boundary>_{xz,yz}_*.png`: final and first delivery as stored and with greys 190-250 stretched, a tick
   at the boundary) show the blocks at 3279 and 12529 in both, and more single-slice stripes in the first delivery.
+
+## Neuropil against the other tissue (35h final, 2 Dec 2026)
+
+Whether the steps at the layout changes and restarts are in the neuropil too, or mainly in the other tissue (cell
+bodies, gut, muscle):
+
+```
+sbatch dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_resin_lines/scripts/neuropil_split.py \
+    --config <config> --volume <volume> --boundary 828 --boundary 3279 --boundary 12529 --boundary 13771 \
+    --boundary 15057 --boundary 15378 --boundary 17670 --xz 3279:9600 --xz 3279:auto --xz 12529:2400 \
+    --xz 12529:auto --out <qc>/resin_lines/neuropil_split
+```
+
+and once more with `--grid 32 --no-overlay --out <qc>/resin_lines/neuropil_split/grid32`.
+
+- **Method:** scale 3, 16 x 16 boxes, 4 planes either side, steps on one set of pixels for both sides, as above.
+  The neuropil mask is the dataset's own (work/refmask, the mask the contrast standard is measured on: yes/no per
+  ~2 um cell of each tile slice's 128 nm preview thumbnail), placed in the volume with the render plan (tile
+  transforms, the 180 degree turn; as `tools/refmask_check.py` does) for the middle slice of each of the 8 planes.
+  Neuropil: tissue greys (60-195, median over the 8 planes) inside the mask in all 8 slices and more than 1 um
+  inside its edge. Other tissue: tissue greys the mask scores as tissue (not background) in all 8 slices, more than
+  1 um from the neuropil in all of them. The margins and the places where the slices disagree (3-9 % of the
+  tissue) are in neither. Neuropil is 12-35 % of the tissue at these places; at 17670 the field holds none.
+- **Mask check** (`overlay_z<Z>.png`, by eye): the mask lies on the brain's neuropil; the cell-body rind, the gut
+  and the tissue around them are other tissue. A few rind patches that the mask calls neuropil in some slices fall
+  in neither class. A first version also counted smooth resin-like areas with greys under 200 as other tissue;
+  requiring the mask's tissue score removed them. After 12529 the tiles are smaller (the field shrinks), so the
+  outer frame has data on one side only and is left out.
+- **Control:** the same measure 160 slices before each boundary, where nothing changes: median |step| 0.7-1.1
+  (neuropil), 0.8-1.2 (other tissue), 0.2-0.9 (resin).
+
+Per boundary: boxes, median |step| (95th percentile of |step|), signed median; greys.
+
+| Boundary | Neuropil | Other tissue | Resin |
+|---|---|---|---|
+| 828 (layout) | 35: 2.5 (14.8), -0.6 | 173: 5.4 (13.9), -0.5 | 113: 4.1 (10.7), +0.4 |
+| 3279 (3x3 to 2x2) | 28: 3.7 (8.8), +2.6 | 189: 11.9 (24.2), +4.7 | 84: 11.6 (22.8), +4.0 |
+| 12529 (layout) | 78: 4.8 (13.0), -0.4 | 134: 12.0 (40.6), -12.0 | 35: 13.6 (35.6), -13.6 |
+| 13771 (layout) | 52: 1.2 (3.9), +0.8 | 133: 2.6 (8.0), -0.7 | 33: 1.5 (3.9), +1.1 |
+| 15057 (restart) | 30: 1.1 (3.1), -0.9 | 155: 1.6 (5.3), 0.0 | 45: 3.0 (10.7), +3.0 |
+| 15378 (layout) | 26: 2.0 (5.0), +0.5 | 125: 3.1 (9.1), +0.6 | 35: 3.8 (14.1), +0.8 |
+| 17670 (restart) | no neuropil | 91: 1.2 (6.6), +0.7 | 100: 4.0 (6.2), +4.0 |
+
+In the boxes holding both (at least 10 % of the box each):
+
+| Boundary | Boxes | Median abs, neuropil / other | Correlation | Slope other on neuropil (principal axis) |
+|---|---|---|---|---|
+| 828 | 12 | 3.2 / 2.7 | 0.90 | 0.50 (0.52) |
+| 3279 | 7 | 5.1 / 7.9 | 0.85 | 1.28 (1.60) |
+| 12529 | 22 | 3.3 / 7.0 | 0.91 | 1.24 (1.40) |
+| 13771 | 8 | 1.0 / 1.1 | -0.12 | - |
+| 15057 | 15 | 1.0 / 1.5 | -0.12 | - |
+| 15378 | 17 | 1.6 / 2.7 | 0.41 | 0.41 (0.99) |
+
+- **The neuropil steps too**, at 3.5-7 times the control at 828, 3279 and 12529, and by region: at 12529 from -16
+  to +13 over the neuropil (the outer part of the left lobe brighter, the outer edge of the right lobe darker;
+  `maps.png`), at 3279 from -8 to +10. At 13771, 15057 and 15378 its steps are 1-2.6 times the control.
+- **Over all boxes, the other tissue steps 2-3 times as much** at 3279 and 12529, and most of that is where it
+  lies: the neuropil is in the middle of the field, the largest steps are at the field's edges (12529) and in its
+  top corners (3279), where there is only other tissue. Other tissue in the boxes shared with neuropil steps 7.0
+  and 7.9 (median |step|) against 12.0 and 11.9 over all its boxes. In the shared boxes the two follow each other
+  (correlation 0.85-0.91 at 828, 3279, 12529), the other tissue by 1.2-1.4 times the neuropil's step at 3279 and
+  12529 and 0.5 times at 828 (7-22 boxes). Within a box the other tissue lies on the outer side of the neuropil,
+  toward the larger steps, so part of that ratio may be place rather than tissue (not separated; a 32 x 32 grid
+  leaves fewer boxes with both, 2-15).
+- **Not a gain about the neuropil's grey:** per box, the steps of the tissue grey bands 60-120, 120-140, 140-160,
+  160-175 and 175-195 are nearly the same (`bands.png`): the steps are an offset shared by all greys. A line
+  c + g (grey - 150) per box: median |c| 11.1 (3279), 8.7 (12529), 4.6 (828); the grey-dependent part over 45
+  greys, median |45 g|, 2.4-2.6, against 1.6-1.9 at the controls. Where it is above the control (3279, 828) it has
+  the step's sign and grows with the grey (steps in proportion to grey + 150 at 3279, grey + 60 at 828: brighter
+  greys step a little more, darker ones a little less); at 12529 there is none. The fitted gain does not predict a
+  box's other-minus-neuropil difference (correlation -0.07 to -0.34 at 828, 3279 and 12529). The two classes have
+  about the same mean grey
+  here (neuropil 143-147, other tissue 141-159), so a gain could not separate them much in any case.
+- At 15057 (a restart) the darkest band (60-120) steps by -5.3 (median over 94 boxes, down to -20) where the
+  other bands hardly step (`bands.png`); not traced further.
+- **Views:** `z3279_xz_y9600.png`, `z3279_xz_y20276.png` (through the neuropil), `z12529_xz_y2400.png`,
+  `z12529_xz_y8020.png` (through the neuropil): x-z at scale 3, 100 planes either side, as stored and with the
+  mask's edge in yellow. Also `maps.png` (per box: neuropil, other tissue, their difference, resin),
+  `neuropil_vs_other.png` (per box, the two steps), `summary.csv`, `boxes.csv`.
