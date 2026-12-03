@@ -240,6 +240,14 @@ patchgrid:                   # within-tile brightness shapes per tile position a
   gain_cnr_min: 8.0          # bins with less contrast than this (resin) give no gain equation (8 for 2x2 tiles of ~13k px)
   reference: null            # R, the raw intensity at which the shapes' change c is defined; null: the median bin centre
 
+kfshading:                   # flat-field and within-tile shapes at keyframes along z, interpolated (in testing)
+  enabled: false             # true: replaces the per-segment flat-field and shapes in intensity, zrelations,
+                             # refstats and render (after Janelia render's emshading keyframes); needs shading
+  output: null               # a variant's name: its keyframes in work/kfshading/<output>/
+  window: 1000               # selected slices per keyframe window (each segment split into round(n / window))
+  field_every: null          # flat-field from every N-th selected slice of a window; null: shading.every
+  shape_every: null          # shapes from every N-th measured slice of a window; null: patchgrid.every
+
 zrelations:                  # each tile against itself in the next slices (for intensity.balance_z_distance > 0), from
                              # the preview thumbnails' tissue, flat-fielded and shape-corrected, percentile matched;
                              # run_pipeline.sh runs it after patchgrid when intensity.balance_z_distance > 0

@@ -71,6 +71,18 @@ def _design(shape, degree):
     return np.stack([x.ravel() ** i * y.ravel() ** j for i, j in _terms(degree)], axis=1)
 
 
+def fit_log(mean_map, count, degree=2, min_count=5, max_gain=1.5, prior_weight=0.2):
+    """(design matrix, polynomial coefficients of log gain, pixels used) of ``fit_field``'s fit, or None."""
+    ok = count >= min_count
+    if ok.sum() < 10 * len(_terms(degree)):
+        return None
+    A = _design(mean_map.shape, degree)
+    w = np.sqrt(np.concatenate([count[ok].astype(float), np.full(A.shape[0], prior_weight)]))
+    y = np.concatenate([np.log(np.clip(mean_map[ok], 1 / max_gain, max_gain)), np.zeros(A.shape[0])])
+    rows = np.vstack([A[ok.ravel()], A])
+    return A, np.linalg.lstsq(rows * w[:, None], y * w, rcond=None)[0], ok
+
+
 def fit_field(mean_map, count, degree=2, min_count=5, max_gain=1.5, prior_weight=0.2):
     """Smooth gain field (float32, mean 1 over the counted pixels) from the per-pixel mean relative
     brightness and the number of slices behind each pixel.
@@ -80,44 +92,58 @@ def fit_field(mean_map, count, degree=2, min_count=5, max_gain=1.5, prior_weight
     polynomial follows the data where there is plenty and relaxes to no correction where there
     is none (instead of extrapolating into an unmeasured corner).
     """
-    ok = count >= min_count
-    if ok.sum() < 10 * len(_terms(degree)):
+    found = fit_log(mean_map, count, degree, min_count, max_gain, prior_weight)
+    if found is None:
         return None
-    A = _design(mean_map.shape, degree)
-    w = np.sqrt(np.concatenate([count[ok].astype(float), np.full(A.shape[0], prior_weight)]))
-    y = np.concatenate([np.log(np.clip(mean_map[ok], 1 / max_gain, max_gain)), np.zeros(A.shape[0])])
-    rows = np.vstack([A[ok.ravel()], A])
-    coef = np.linalg.lstsq(rows * w[:, None], y * w, rcond=None)[0]
+    A, coef, ok = found
     field = np.exp(A @ coef).reshape(mean_map.shape)
     field /= np.average(field[ok], weights=count[ok])
     return np.clip(field, 1 / max_gain, max_gain).astype(np.float32)
 
 
-def measure(cfg):
-    """Per (segment, tile): (mean relative brightness map, count map, n slices) from the thumbnails."""
-    c = cfg["shading"]
+def thumbnail_rows(cfg):
+    """Selected (z, tile) with segment, thumbnail (npy, i) and the preview's p0_5, p99_5 (its autoscale)."""
     sl = load_slices(cfg)
     thumbs_dir = step_path(cfg, "preview", "thumbs")
     idx = pd.read_csv(thumbs_dir / "index.csv", dtype={"tile": str})
     stats = pd.read_csv(step_path(cfg, "preview", "stats.csv"), dtype={"tile": str})[["z", "tile", "p0_5", "p99_5"]]
-    df = sl[["z", "tile", "segment"]].merge(idx, on=["z", "tile"]).merge(stats, on=["z", "tile"])
+    return sl[["z", "tile", "segment"]].merge(idx, on=["z", "tile"]).merge(stats, on=["z", "tile"]), thumbs_dir
+
+
+def slice_ratios(t8, lo, hi):
+    """One thumbnail's relative brightness: (tissue mask, v / tissue median on it, resin mask, v / resin median on
+    it), v the thumbnail's raw values; None when it holds too little tissue to count; the resin mask None when it
+    holds too little plain bright resin."""
+    bg = background.mask(t8)
+    tissue = ~bg
+    if tissue.sum() < MIN_TISSUE_PX:
+        return None
+    v = thumb_values(t8, lo, hi)
+    resin = bg & (t8 > RESIN_MIN_GREY)
+    ok = resin.sum() >= MIN_TISSUE_PX
+    return (tissue, v[tissue] / np.median(v[tissue]), resin if ok else None,
+            v[resin] / np.median(v[resin]) if ok else None)
+
+
+def measure(cfg):
+    """Per (segment, tile): (mean relative brightness map, count map, n slices) from the thumbnails."""
+    c = cfg["shading"]
+    df, thumbs_dir = thumbnail_rows(cfg)
     zs = sorted(df["z"].unique())[::max(1, int(c["every"]))]
     df = df[df["z"].isin(zs)]
     acc = {}
     rw = float(c["resin_weight"])
     for r in df.itertuples():
         t8 = np.asarray(np.load(thumbs_dir / r.npy, mmap_mode="r")[int(r.i)])
-        bg = background.mask(t8)
-        tissue = ~bg
-        if tissue.sum() < MIN_TISSUE_PX:
+        found = slice_ratios(t8, r.p0_5, r.p99_5)
+        if found is None:
             continue
-        v = thumb_values(t8, r.p0_5, r.p99_5)
+        tissue, rt, resin, rr = found
         s, n, k = acc.setdefault((int(r.segment), r.tile), [np.zeros(t8.shape), np.zeros(t8.shape), 0])
-        s[tissue] += v[tissue] / np.median(v[tissue])
+        s[tissue] += rt
         n[tissue] += 1
-        resin = bg & (t8 > RESIN_MIN_GREY)
-        if rw > 0 and resin.sum() >= MIN_TISSUE_PX:
-            s[resin] += rw * v[resin] / np.median(v[resin])
+        if rw > 0 and resin is not None:
+            s[resin] += rw * rr
             n[resin] += rw
         acc[(int(r.segment), r.tile)][2] = k + 1
     return {key: (np.divide(s, n, out=np.ones_like(s), where=n > 0), n, k) for key, (s, n, k) in acc.items()}

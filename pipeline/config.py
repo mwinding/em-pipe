@@ -60,8 +60,8 @@ DEFAULTS = {
 }
 
 # Step modules, in pipeline order; each has a DEFAULTS section of the same name.
-STEPS = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "zrelations",
-         "patchsolve", "refstats", "intensity",
+STEPS = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "kfshading",
+         "zrelations", "patchsolve", "refstats", "intensity",
          "destreak",
          "render", "pyramid", "export", "precomputed", "upload", "serve", "movie")
 # run_pipeline.sh's steps, in its order (quality: tools/slice_quality.py; summary: tools/qc_summary.py)

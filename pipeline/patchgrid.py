@@ -220,9 +220,15 @@ def shape_corrected(bins, shapes, R, key="segment"):
     taken where its pixel pairs are (bilinear, as render applies it). Returns a copy with gain, offset
     and centre (now in u_b) replaced.
     """
-    out = bins.copy()
     sga, sca = _shape_values(bins, shapes, "a", key)
     sgb, scb = _shape_values(bins, shapes, "b", key)
+    return carried(bins, sga, sca, sgb, scb, R)
+
+
+def carried(bins, sga, sca, sgb, scb, R):
+    """The bins' relations carried to u = sg (v - R) + R + sc, given each bin's (sg, sc) on side a and b (arrays):
+    a copy with gain, offset and centre (now in u_b) replaced."""
+    out = bins.copy()
     gain, off, m = (bins[c].to_numpy(float) for c in ("gain", "offset", "centre"))
     # u_a = R + sca + sga (gain v_b + off - R), with v_b = R + (u_b - R - scb) / sgb
     g2 = sga * gain / sgb

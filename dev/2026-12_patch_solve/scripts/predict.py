@@ -3,19 +3,32 @@ brightness steps at block boundaries (layout changes and restarts) in resin and 
 segment, seam steps and slice-to-slice flicker, for the final volume's levels and for patch-solve variants.
 
     python dev/2026-12_patch_solve/scripts/predict.py --final CONFIG [--variant NAME=CONFIG ...] --out DIR
+        [--keyframes NAME=KEYFRAMES_NPZ ...] [--far 48:48,150:150] [--far-every 2] [--classes]
         [--boundaries 828,3279,12529,13771,15378,15057,17670] [--half 32] [--drift 3279:12528]
         [--drift-slices 400] [--drift-every 4] [--measured STEPS_DIR] [--grid 16]
 
 A slice as render would write it, at the thumbnails' scale (16 aligned px per pixel): every tile's preview
 thumbnail (uint8, autoscaled per tile slice; dithered within its grey levels as the zrelations step does) is
 flat-fielded and given its within-tile shape (the final: patchgrid's per segment; a variant: patchsolve's per
-slice), put through the tile slice's window (lo, hi) to greys 0-255 (rounded, clipped), and placed on the volume's
-canvas with the final render plan's transforms, each pixel from the tile whose edges are farthest (blend: cut),
-rotated as stored. Not modelled: decurtaining (stripes, not levels) and align's elastic fields.
+slice, or kfshading's keyframed flat-field and shape at the slice), put through the tile slice's window (lo, hi) to
+greys 0-255 (rounded, clipped), and placed on the volume's canvas with the final render plan's transforms, each pixel
+from the tile whose edges are farthest (blend: cut), rotated as stored. Not modelled: decurtaining (stripes, not
+levels) and align's elastic fields. A variant is a config with patchsolve.enabled or kfshading.enabled; --keyframes
+NAME=PATH a kfshading keyframes.npz (e.g. from dev/2026-12_keyframed_shading/scripts/keyframe_check.py) applied with
+the final's levels (what the keyframed corrections change before any window is set anew).
 
 Boxes as tools/zflicker.py --scale 3 --grid 16 lays them on the stored volume; a box's value in a slice is the mean
-grey of its pixels in a range (resin 200-254, tissue 60-195) when at least a quarter of the box is in it. A step is
-the mean over the --half slices after a boundary minus the --half before, per box. Drift: per box the mean over the
+grey of its pixels in a range (resin 200-254, tissue 60-195) when at least a quarter of the box is in it. With
+--classes the tissue is also split by the dataset's neuropil mask (work/refmask cells placed with the tile, as the
+thumbnail): neuropil (tissue greys in reference cells, more than 1 um inside them) and other tissue (tissue greys in
+tissue cells more than 1 um from reference cells), each counted where at least a tenth of the box holds it
+(dev/2026-12_resin_lines/scripts/neuropil_split.py does the same in a rendered volume). Every box is also called
+"edge" when its centre lies within 1.5 box heights of the field's outer edge (the nearest canvas pixel without data in
+any slice it is measured in) and "inner" otherwise. A near step is
+the mean over the --half slices after a boundary minus the --half before, per box; a far step (--far GAP:LEN, each)
+the mean over slices b + GAP .. b + GAP + LEN - 1 minus b - GAP - LEN .. b - GAP - 1 (every --far-every-th slice): 48:48
+is slab_profiles.py's far window (slices 48-95 either side), which takes in a ramp of up to ~2 x 48 slices whole.
+Drift: per box the mean over the
 last --drift-slices of the segment minus the first (every --drift-every-th slice). Flicker: in the slices around
 every boundary, each box's value minus its running mean over 9 slices, split into the part shared by the slice
 (median over boxes) and the rest (tools/zflicker.py), and from the levels over the whole run (each tile's tissue
@@ -33,9 +46,9 @@ with its own levels instead.
 With --measured (tools/../dev/2026-12_resin_lines resin_steps.py output of the final volume): the predicted steps
 of the final against the measured ones, box by box (validation of the prediction).
 
-Writes DIR/steps.csv (per boundary, version, range: median, median |step|, p95 and largest |step|, boxes),
-step_boxes.csv, drift.csv, flicker.csv, seams.csv, validation.csv, refstats_<variant>.csv, levels_<variant>.csv,
-predict.json and steps.png, maps.png.
+Writes DIR/steps.csv (per boundary, version, window (near, far<GAP>), range and zone (all, edge, inner): median,
+median |step|, p95 and largest |step|, boxes), step_boxes.csv, drift.csv (per box, with its zone), flicker.csv,
+seams.csv, validation.csv, refstats_<variant>.csv, levels_<variant>.csv, predict.json and steps.png, maps.png.
 """
 import argparse
 import copy
@@ -47,11 +60,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+from scipy import ndimage
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from pipeline import intensity, patchgrid, patchsolve, refmask, refstats, render, shading, transforms  # noqa: E402
+from pipeline import (intensity, kfshading, patchgrid, patchsolve, refmask, refstats, render, shading,  # noqa: E402
+                      transforms)
 from pipeline.config import load_config  # noqa: E402
 from pipeline.preview import thumb_to_tile  # noqa: E402
 from pipeline.slices import load_slices  # noqa: E402
@@ -61,7 +76,11 @@ from zflicker import residuals, summarise  # noqa: E402
 
 S = 16                       # aligned px per canvas px (the thumbnails' scale)
 RANGES = {"resin": (200, 254), "tissue": (60, 195)}
+CLASSES = ("neuropil", "other")   # tissue split by the neuropil mask (--classes)
 MIN_FRAC = 0.25
+MIN_FRAC_CLASS = 0.1         # a box counts for neuropil or other tissue with a tenth of it in the class
+CLASS_MARGIN = 8             # canvas px (128 nm): 1 um inside the reference cells / away from them
+EDGE_BOXES = 1.5             # a box is "edge" when its centre is within this many box heights of the field's edge
 
 
 def rsd(a):
@@ -71,10 +90,11 @@ def rsd(a):
 
 
 class Version:
-    """One set of corrections and levels: flat-field, within-tile shapes (per segment or per slice), lo/hi."""
+    """One set of corrections and levels: flat-field, within-tile shapes (per segment, per slice from patchsolve, or
+    keyframed from kfshading), lo/hi."""
 
-    def __init__(self, name, cfg, levels, per_slice):
-        self.name, self.cfg, self.per_slice = name, cfg, per_slice
+    def __init__(self, name, cfg, levels, per_slice=False, keyframes=None):
+        self.name, self.cfg, self.per_slice, self.kf = name, cfg, per_slice, keyframes
         self.fields = shading.load(cfg)
         self.shapes, self.R = patchsolve.load(cfg) if per_slice else patchgrid.load(cfg)
         self.lv = levels.set_index(["z", "tile"])[["lo", "hi"]]
@@ -82,6 +102,18 @@ class Version:
 
     def gain_offset(self, z, tile, seg, tile_shape, thumb_shape):
         """(gain, offset) at thumbnail resolution: u = gain v + offset (flat-field and shape)."""
+        if self.kf is not None:
+            if self.kf.R is not None:
+                g, o = self.kf.tile_fields(z, seg, tile, tile_shape)
+            else:
+                f = self.kf.field(z, seg, tile)
+                g = (1.0 / f).astype(np.float32) if f is not None else np.ones((1, 1), np.float32)
+                o = np.zeros(g.shape, np.float32)
+            if g.shape != tuple(thumb_shape):
+                size = (thumb_shape[1], thumb_shape[0])
+                g = cv2.resize(g, size, interpolation=cv2.INTER_LINEAR)
+                o = cv2.resize(o, size, interpolation=cv2.INTER_LINEAR)
+            return g, o
         key = (z, tile) if self.per_slice else (seg, tile)
         if not self.per_slice and (key, thumb_shape) in self._cache:
             return self._cache[(key, thumb_shape)]
@@ -127,28 +159,48 @@ class Canvas:
         M[:, 2] -= self.origin + (S - 1) / 2.0
         return M / S
 
-    def boxes(self, grey):
-        """{range: (grid, grid) mean grey of the box's pixels in the range, NaN with too few}."""
+    def boxes(self, grey, cls=None):
+        """{range: (grid, grid) mean grey of the box's pixels in the range, NaN with too few}; with ``cls`` (the
+        slice's cell classes on the canvas: refmask.CELL_*) also neuropil and other tissue."""
+        masks = {name: ((grey >= lo) & (grey <= hi), MIN_FRAC) for name, (lo, hi) in RANGES.items()}
+        if cls is not None:
+            tissue = masks["tissue"][0]
+            ref = cls == refmask.CELL_REFERENCE
+            near_ref = ndimage.binary_dilation(ref, iterations=CLASS_MARGIN)
+            masks["neuropil"] = (tissue & ndimage.binary_erosion(ref, iterations=CLASS_MARGIN), MIN_FRAC_CLASS)
+            masks["other"] = (tissue & (cls == refmask.CELL_TISSUE) & ~near_ref, MIN_FRAC_CLASS)
         out = {}
         g = self.grid
-        for name, (lo, hi) in RANGES.items():
+        for name, (m, frac) in masks.items():
             v = np.full((g, g), np.nan)
-            m = (grey >= lo) & (grey <= hi)
             for i in range(g):
                 for j in range(g):
                     sl = (slice(self.ys[i], self.ys[i + 1]), slice(self.xs[j], self.xs[j + 1]))
                     mm = m[sl]
                     n = int(mm.sum())
-                    if n and n >= MIN_FRAC * mm.size:
+                    if n and n >= frac * mm.size:
                         v[i, j] = float(grey[sl][mm].mean())
             out[name] = v
         return out
 
+    def edge_distance(self, grey):
+        """(grid, grid): each box centre's distance (canvas px) to the nearest canvas pixel without data."""
+        d = ndimage.distance_transform_edt(np.isfinite(grey))
+        g = self.grid
+        cy = [(self.ys[i] + self.ys[i + 1]) // 2 for i in range(g)]
+        cx = [(self.xs[j] + self.xs[j + 1]) // 2 for j in range(g)]
+        return d[np.ix_(np.clip(cy, 0, d.shape[0] - 1), np.clip(cx, 0, d.shape[1] - 1))]
 
-def slice_grey(z, canvas, thumbs, slices, ver):
-    """The slice's predicted greys on the canvas (float, NaN where no tile), stored orientation."""
+    def box_height(self):
+        return float(np.median(np.diff(self.ys)))
+
+
+def slice_grey(z, canvas, thumbs, slices, ver, cells=None):
+    """The slice's predicted greys on the canvas (float, NaN where no tile), stored orientation; with ``cells``
+    (refmask.Cells) also (greys, cell classes on the canvas)."""
     best = np.full(canvas.shape, -np.inf, np.float32)
     out = np.full(canvas.shape, np.nan, np.float32)
+    cls = np.zeros(canvas.shape, np.uint8) if cells is not None else None
     recs = slices.get(z, {})
     for r in canvas.by_z.get(z, []):
         t = r["tile"]
@@ -176,19 +228,34 @@ def slice_grey(z, canvas, thumbs, slices, ver):
         cov = cv2.warpAffine(np.ones(t8.shape, np.float32), M, size, flags=cv2.INTER_NEAREST, borderValue=0) > 0.5
         better = cov & (ws > best)
         best[better], out[better] = ws[better], wg[better]
-    return out[::-1, ::-1] if canvas.rotated else out
+        if cls is not None:
+            code = cells.get(z, t)
+            if code is not None:
+                px = refstats._on_grid(code, cells.cell_px, t8.shape, t8.shape).astype(np.uint8)
+                wc = cv2.warpAffine(px, M, size, flags=cv2.INTER_NEAREST, borderValue=0)
+                cls[better] = wc[better]
+            else:
+                cls[better] = 0
+    if canvas.rotated:
+        out = out[::-1, ::-1]
+        cls = cls[::-1, ::-1] if cls is not None else None
+    return out if cells is None else (out, cls)
 
 
-def box_series(zs, canvas, thumbs, slices, ver):
-    """DataFrame (z, box, range, value) of the predicted box means of slices zs."""
+def box_series(zs, canvas, thumbs, slices, ver, cells=None):
+    """DataFrame (z, box, range, value, edge) of the predicted box means of slices zs (edge: the box centre's
+    distance to the field's edge in that slice, canvas px)."""
     rows = []
     for z in zs:
-        b = canvas.boxes(slice_grey(z, canvas, thumbs, slices, ver))
+        got = slice_grey(z, canvas, thumbs, slices, ver, cells)
+        grey, cls = got if cells is not None else (got, None)
+        b = canvas.boxes(grey, cls)
+        ed = canvas.edge_distance(grey)
         for name, v in b.items():
             for (i, j), val in np.ndenumerate(v):
                 if np.isfinite(val):
-                    rows.append((z, f"{i}-{j}", name, val))
-    return pd.DataFrame(rows, columns=["z", "box", "range", "value"])
+                    rows.append((z, f"{i}-{j}", name, val, ed[i, j]))
+    return pd.DataFrame(rows, columns=["z", "box", "range", "value", "edge"])
 
 
 # ----- predicted reference statistics of a variant ---------------------------------------------------------------
@@ -280,17 +347,44 @@ def fixed_version(ver):
 
 def steps_at(series, z, half, zs_all):
     """Per (range, box): mean over the half selected slices from z minus the half before (NaN with fewer than half/2
-    values on a side)."""
+    values on a side), and the box's smallest distance to the field's edge in those slices."""
     before = [q for q in zs_all if q < z][-half:]
     after = [q for q in zs_all if q >= z][:half]
-    s = series[series["z"].isin(before + after)].copy()
-    s["side"] = np.where(s["z"] >= z, "after", "before")
+    return window_step(series, before, after, half / 2)
+
+
+def far_step(series, z, gap, length, zs_all):
+    """As steps_at, between the slices z + gap .. z + gap + length - 1 and z - gap - length .. z - gap - 1 (those in
+    the series), each side needing half of the series' slices there."""
+    have = set(series["z"].unique())
+    before = [q for q in zs_all if z - gap - length <= q <= z - gap - 1 and q in have]
+    after = [q for q in zs_all if z + gap <= q <= z + gap + length - 1 and q in have]
+    if not before or not after:
+        return pd.DataFrame(columns=["range", "box", "step", "edge"])
+    return window_step(series, before, after, max(1, min(len(before), len(after)) / 2))
+
+
+def window_step(series, before, after, need):
+    s = series[series["z"].isin(list(before) + list(after))].copy()
+    s["side"] = np.where(s["z"].isin(after), "after", "before")
     m = s.groupby(["range", "box", "side"])["value"].agg(["mean", "count"]).unstack("side")
     if ("count", "before") not in m.columns or ("count", "after") not in m.columns:   # no box in range on a side
-        return pd.DataFrame(columns=["range", "box", "step"])
-    ok = (m[("count", "before")] >= half / 2) & (m[("count", "after")] >= half / 2)
-    st = (m[("mean", "after")] - m[("mean", "before")])[ok]
-    return st.rename("step").reset_index()
+        return pd.DataFrame(columns=["range", "box", "step", "edge"])
+    ok = (m[("count", "before")] >= need) & (m[("count", "after")] >= need)
+    st = (m[("mean", "after")] - m[("mean", "before")])[ok].rename("step").reset_index()
+    edge = s.groupby(["range", "box"])["edge"].min().rename("edge").reset_index()
+    return st.merge(edge, on=["range", "box"], how="left")
+
+
+def zone_rows(st, edge_px, **keys):
+    """summary_row of the steps over all boxes, the edge boxes and the inner ones, per range."""
+    rows = []
+    for rng in st["range"].unique() if len(st) else []:
+        s = st[st["range"] == rng]
+        for zone, sel in (("all", np.ones(len(s), bool)), ("edge", (s["edge"] < edge_px).to_numpy()),
+                          ("inner", (s["edge"] >= edge_px).to_numpy())):
+            rows.append({**keys, "range": rng, "zone": zone, **summary_row(s.loc[sel, "step"])})
+    return rows
 
 
 def seam_steps(rel, lv):
@@ -325,6 +419,7 @@ def draw(steps, out):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    steps = steps[(steps["window"] == "near") & (steps["zone"] == "all")]
     bounds = sorted(steps["z"].unique())
     vers = list(dict.fromkeys(steps["version"]))
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), layout="constrained", sharey=True)
@@ -348,6 +443,7 @@ def draw_maps(boxes, drift, grid, out):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    boxes = boxes[boxes["window"] == "near"]
     vers = list(dict.fromkeys(boxes["version"]))
     panels = [(z, rng) for z in sorted(boxes["z"].unique()) if z in (3279, 12529) for rng in RANGES]
     panels += [("drift", rng) for rng in RANGES]
@@ -377,7 +473,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--final", required=True, help="the config the final volume was rendered with")
     p.add_argument("--variant", action="append", default=[], metavar="NAME=CONFIG",
-                   help="a config with patchsolve.enabled (solved)")
+                   help="a config with patchsolve.enabled (solved) or kfshading.enabled (keyframes estimated)")
+    p.add_argument("--keyframes", action="append", default=[], metavar="NAME=NPZ",
+                   help="kfshading keyframes applied with the final's config and levels")
+    p.add_argument("--far", default="48:48,150:150", help="far windows GAP:LEN (comma-separated; empty: none)")
+    p.add_argument("--far-every", type=int, default=2, help="every N-th slice in the far windows")
+    p.add_argument("--classes", action="store_true", help="also neuropil and other tissue (the refmask cells)")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--boundaries", default="828,3279,12529,13771,15378,15057,17670")
     p.add_argument("--half", type=int, default=32)
@@ -411,13 +512,21 @@ def main(argv=None):
     versions = [Version("final", cfg_f, lv_f, per_slice=False)]
     summary = {"final": args.final, "variants": {}, "refstats_qc": {}}
     bal_f = None
+    for spec in args.keyframes:
+        name, _, path = spec.partition("=")
+        base_shapes, _ = patchgrid.load(cfg_f)
+        kf = kfshading.Keyframes(path, shading.load(cfg_f), base_shapes)
+        versions.append(Version(name, cfg_f, lv_f, keyframes=kf))
+        summary["variants"][name] = f"keyframes {path} with the final's levels"
     for spec in args.variant:
         name, _, path = spec.partition("=")
         cfg_v = load_config(path)
-        if not patchsolve.enabled(cfg_v):
-            sys.exit(f"{path}: patchsolve.enabled is false")
+        if not (patchsolve.enabled(cfg_v) or kfshading.enabled(cfg_v)):
+            sys.exit(f"{path}: neither patchsolve.enabled nor kfshading.enabled")
         bal_v = intensity.balanced_scale(cfg_v)
-        ver_v = Version(name, cfg_v, pd.DataFrame(columns=["z", "tile", "lo", "hi"]), per_slice=True)
+        kf_v = kfshading.load(cfg_v)[0] if kfshading.enabled(cfg_v) else None
+        ver_v = Version(name, cfg_v, pd.DataFrame(columns=["z", "tile", "lo", "hi"]),
+                        per_slice=patchsolve.enabled(cfg_v), keyframes=kf_v)
         own = intensity.levels_path(cfg_v)
         if args.work_levels and own.exists():
             lv = pd.read_csv(own, dtype={"tile": str})[["z", "tile", "lo", "hi"]]
@@ -445,43 +554,62 @@ def main(argv=None):
         ver_v.bal = bal_v
     if args.fixed_window:
         bal_f = intensity.balanced_scale(cfg_f) if bal_f is None else bal_f
-        versions[0].bal = bal_f
+        for ver in versions:
+            if not hasattr(ver, "bal"):   # the final and the keyframes applied with its levels
+                ver.bal = bal_f
         for ver in list(versions):
             versions.append(fixed_version(ver))
 
     bounds = [int(b) for b in args.boundaries.split(",") if b]
+    fars = [tuple(int(v) for v in f.split(":")) for f in args.far.split(",") if f]
     d0, d1 = (int(v) for v in args.drift.split(":"))
     seg_z = [z for z in zs_all if d0 <= z <= d1]
     drift_first = seg_z[:args.drift_slices][::args.drift_every]
     drift_last = seg_z[-args.drift_slices:][::args.drift_every]
-    near = sorted({q for b in bounds for q in zs_all if abs(q - b) <= args.flicker_half})
+    near = {q for b in bounds for q in zs_all if abs(q - b) <= max(args.flicker_half, args.half)}
+    for gap, length in fars:
+        for b in bounds:
+            far_z = [q for q in zs_all if b + gap <= q <= b + gap + length - 1
+                     or b - gap - length <= q <= b - gap - 1]
+            near |= set(far_z[::max(1, args.far_every)])
+    near = sorted(near)
+    cells = refmask.Cells(cfg_f) if args.classes else None
+    ranges = list(RANGES) + (list(CLASSES) if args.classes else [])
+    edge_px = EDGE_BOXES * canvas.box_height()
     step_rows, box_rows, drift_rows, flick_rows, seam_rows = [], [], [], [], []
     for ver in versions:
-        series = box_series(near, canvas, thumbs, slices, ver)
+        series = box_series(near, canvas, thumbs, slices, ver, cells)
         print(f"{ver.name}: {len(near)} slices around the boundaries ({time.monotonic() - t0:.0f} s)", flush=True)
         for b in bounds:
-            st = steps_at(series, b, args.half, zs_all)
-            st["z"], st["version"] = b, ver.name
-            box_rows.append(st)
-            for rng in RANGES:
-                step_rows.append({"z": b, "version": ver.name, "range": rng,
-                                  **summary_row(st.loc[st["range"] == rng, "step"])})
+            found = [("near", steps_at(series, b, args.half, zs_all))]
+            found += [(f"far{gap}", far_step(series, b, gap, length, zs_all)) for gap, length in fars]
+            for wname, st in found:
+                st["z"], st["version"], st["window"] = b, ver.name, wname
+                box_rows.append(st)
+                step_rows += zone_rows(st, edge_px, z=b, version=ver.name, window=wname)
             win = series[(series["z"] >= b - args.flicker_half) & (series["z"] < b + args.flicker_half)]
-            for rng in RANGES:
+            for rng in ranges:
                 s = win[win["range"] == rng][["z", "box", "value"]]
                 if s["z"].nunique() > 10:
                     r, common = residuals(s, 9)
                     flick_rows.append({"z": b, "version": ver.name, "range": rng, "common_sd": round(rsd(common), 3),
                                        "own_sd": round(rsd(r["own"]), 3)})
-        ds = box_series(drift_first + drift_last, canvas, thumbs, slices, ver)
+        ds = box_series(drift_first + drift_last, canvas, thumbs, slices, ver, cells)
         ds["side"] = np.where(ds["z"].isin(drift_last), "last", "first")
         m = ds.groupby(["range", "box", "side"])["value"].mean().unstack("side")
         dr = (m["last"] - m["first"]).rename("drift").reset_index()
+        dr = dr.merge(ds.groupby(["range", "box"])["edge"].min().reset_index(), on=["range", "box"], how="left")
+        dr["zone"] = np.where(dr["edge"] < edge_px, "edge", "inner")
         dr["version"] = ver.name
         drift_rows.append(dr)
         print(f"{ver.name}: drift slices done ({time.monotonic() - t0:.0f} s)", flush=True)
         cfg = ver.cfg
-        rel = intensity.inslice_relations(cfg)
+        if ver.kf is not None and not kfshading.enabled(cfg):   # keyframes applied with the final's config
+            p_ = patchgrid.DEFAULTS["patchgrid"] | (cfg.get("patchgrid") or {})
+            rel = kfshading.carry(patchgrid.read_bins(cfg), ver.kf, ver.kf.base_fields, shapes=True)
+            rel["gw"] = patchgrid.bin_weights(rel, p_["gain_power"], p_["gain_cnr_min"])[1]
+        else:
+            rel = intensity.inslice_relations(cfg)
         lv = ver.lv.reset_index()
         ss = seam_steps(rel, lv)
         seam_rows.append({"version": ver.name, "where": "all", **summary_row(ss["step"])})
@@ -504,12 +632,17 @@ def main(argv=None):
     seams.to_csv(args.out / "seams.csv", index=False)
     summary["drift"] = {f"{v} {rng}": {"median": round(float(g["drift"].median()), 2),
                                         "p10_p90": [round(float(q), 2) for q in g["drift"].quantile([0.1, 0.9])],
+                                        "median_abs_from_median": round(float((g["drift"] - g["drift"].median())
+                                                                              .abs().median()), 2),
                                         "boxes": int(g["drift"].notna().sum())}
                         for (v, rng), g in drift.groupby(["version", "range"], sort=False)}
+    summary["drift_by_zone"] = {f"{v} {rng} {zone}": {"median": round(float(g["drift"].median()), 2),
+                                                      "boxes": int(g["drift"].notna().sum())}
+                                for (v, rng, zone), g in drift.groupby(["version", "range", "zone"], sort=False)}
 
     if args.measured:
         meas = pd.read_csv(args.measured / "boundary_boxes.csv")
-        pred = boxes[boxes["version"] == "final"]
+        pred = boxes[(boxes["version"] == "final") & (boxes["window"] == "near")]
         val = []
         for b in bounds:
             mb = meas[meas["z"] == b]
@@ -543,8 +676,8 @@ def main(argv=None):
     (args.out / "predict.json").write_text(json.dumps(summary, indent=1, default=str))
     draw(steps, args.out)
     draw_maps(boxes, drift, args.grid, args.out)
-    with pd.option_context("display.width", 200):
-        print(steps.to_string(index=False))
+    with pd.option_context("display.width", 200, "display.max_rows", 2000):
+        print(steps[steps["zone"] == "all"].to_string(index=False))
         print(seams.to_string(index=False))
         print(flick.to_string(index=False))
         print(json.dumps(summary["drift"], indent=1))
