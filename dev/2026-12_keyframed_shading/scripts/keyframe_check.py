@@ -43,8 +43,8 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from pipeline import kfshading, patchgrid, render, shading  # noqa: E402
-from pipeline.config import load_config  # noqa: E402
+from pipeline import intensity, kfshading, patchgrid, render, shading  # noqa: E402
+from pipeline.config import load_config, step_path  # noqa: E402
 from pipeline.slices import load_slices  # noqa: E402
 
 VARIANTS = {"mixed": (1.0, None), "tissue": (1.0, 0.0), "resin": (0.0, 1.0)}
@@ -67,10 +67,14 @@ def pattern(field):
 
 
 def greys_per_unit(cfg, R):
-    """Per segment: greys per unit of relative field change, R x 255 / the median window width (final levels)."""
-    plan = pd.read_csv(render.volume_paths(cfg)[1] / "tiles.csv", dtype={"tile": str})
+    """Per segment: greys per unit of relative field change, R x 255 / the median window width (the render plan's
+    levels, else intensity's); R: patchgrid's reference, else the median tissue median of the preview."""
+    plan = render.volume_paths(cfg)[1] / "tiles.csv"
+    levels = pd.read_csv(plan if plan.exists() else intensity.levels_path(cfg), dtype={"tile": str})
+    if R is None:
+        R = float(pd.read_csv(step_path(cfg, "preview", "stats.csv"))["t_p50"].median())
     sl = load_slices(cfg)[["z", "tile", "segment"]]
-    d = plan.merge(sl, on=["z", "tile"])
+    d = levels[["z", "tile", "lo", "hi"]].merge(sl, on=["z", "tile"])
     width = (d["hi"] - d["lo"]).groupby(d["segment"]).median()
     return {int(s): R * 255.0 / float(w) for s, w in width.items()}
 
