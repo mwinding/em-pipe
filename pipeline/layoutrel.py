@@ -42,6 +42,21 @@ within-tile shapes, which leave brightness steps of 9-12 greys median over 64 nm
   overlaps, which see what the relation changed between the tiles. What the relation adds is the brightness pattern
   within and across the new tiles, matched to the old layout at the change.
 
+``grid``: the above is ``tile`` (the cells are each new tile's patches). On 35h's 2x2 layouts the maps fitted per tile
+did not agree where the tiles overlap, which doubled the seams (dev/2026-12_layout_relation). ``field`` is render's
+geometry: the cells lie on the intersection of the two slices' bounds (each slice's tiles' footprints together,
+clipped by ``margin_px`` at the left and top as render clips it), 8 x 8 of them, and each slice is made into one
+image there at the thumbnails' scale (every place from the tile whose edges are farthest, as em-pipe's render cuts
+between tiles), on its corrected values as above. Then as render's matcher: per cell a RANSAC line through the pixel
+pairs (render's RansacRegressionReduceFilter: 1000 tries, inliers within 0.1 of the 0-1 range, at least 10 and 10 %,
+refitted dropping pairs beyond 3 x the median error) reduced to two matches at its lowest and highest inlier; both
+images' maps free and solved together (``solve_field``), neighbours tied by two matches at 0 and 1 as strongly as a
+cell pair (``neighbour`` 1), each map pulled 1 % towards a translation and 1 % towards no change (``lambda1``,
+``lambda2``); the relation q then the inverse of p per cell, a map on the field. render works on 8-bit images (0-1):
+here the old image's p0.5-p99.5 is taken as 0-1. Every new tile takes its part of that one map: the map at its patch
+centres (bilinear between the cell centres, held beyond them), so two tiles get the same values where they overlap;
+then composed and scaled as above. ``pairs`` must be 1.
+
 Use (with ``enabled``): ``patchgrid.load`` returns the composed shapes (and ``patchgrid.digest`` identifies them),
 so zrelations, intensity, refstats and render apply them as they apply the per-segment shapes. zrelations and
 refstats must be measured anew (their digests include the relations; give them their own ``output``). Off by
@@ -49,9 +64,9 @@ default: with ``enabled: false`` nothing changes in any digest.
 
 A step of its own after patchgrid (``python -m pipeline.layoutrel --config C``; run_pipeline.sh runs it when
 ``enabled``). Writes work/layoutrel[/<output>]/relations.npz (per tile of every later segment: segment, tile, G, C on
-the tile's patchgrid-corrected values, c = G (u - R) + R + C; R; grid), bins.csv (the measured bins, carried),
-relations.json (settings, inputs, per change the bins and how well the map matches them) and
-qc/layoutrel[_<output>].png.
+the tile's patchgrid-corrected values, c = G (u - R) + R + C; R; grid), bins.csv (the measured bins, carried; with
+grid field the cells' lines), relations.json (settings, inputs, per change the bins and how well the map matches
+them), with grid field fields.npz (per change the box and the field map's G, C) and qc/layoutrel[_<output>].png.
 """
 
 import copy
@@ -65,9 +80,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import patchgrid, patchsolve, shading
+from . import patchgrid, patchsolve, shading, transforms
 from .cli import atomic_write, base_parser, setup
 from .config import deep_merge, get, qc_path, step_path
+from .preview import thumb_to_tile
 from .slices import load_slices
 from .stats import robust_sd
 
@@ -90,10 +106,23 @@ DEFAULTS = {
         # pull of every patch towards no change, relative to all its relations (render's lambda 0.01, halved as
         # smooth; the gain is pulled twice as hard, towards a translation and towards no change)
         "pull": 0.005,
+        # where the 8 x 8 cells lie: tile, on each new tile (its patchgrid patches, each map fitted on its own: the
+        # maps of two new tiles can differ where they overlap) | field, render's: on the intersection of the two
+        # slices' bounds, one map for the whole field that every new tile takes its part of (pairs must be 1;
+        # smooth and pull are not used, render's own weights below are)
+        "grid": "tile",
+        # grid field, as render: the intersection clipped by this many aligned px at its left and top
+        # (overlapClipMarginPixels 200), neighbouring cells tied as strongly as a cell pair, each cell's map pulled
+        # lambda1 towards a translation and lambda2 towards no change (AffineIntensityCorrectionStrategy, 0.01 each)
+        "margin_px": 200,
+        "neighbour": 1.0,
+        "lambda1": 0.01,
+        "lambda2": 0.01,
     },
 }
 
 MEASURE_KEYS = ("pairs", "min_pairs", "reject")
+GRIDS = ("tile", "field")
 
 
 def settings_of(cfg):
@@ -121,11 +150,19 @@ def check_settings(cfg):
     s = settings_of(cfg)
     if not int(s["pairs"]) >= 1:
         raise ValueError("layoutrel.pairs must be at least 1")
-    for key in ("min_pairs", "reject", "smooth"):
+    for key in ("min_pairs", "reject", "smooth", "neighbour"):
         if not float(s[key]) > 0:
             raise ValueError(f"layoutrel.{key} must be positive")
-    if not float(s["pull"]) >= 0:
-        raise ValueError("layoutrel.pull must be 0 or more")
+    for key in ("pull", "margin_px"):
+        if not float(s[key]) >= 0:
+            raise ValueError(f"layoutrel.{key} must be 0 or more")
+    for key in ("lambda1", "lambda2"):
+        if not 0 <= float(s[key]) < 1:
+            raise ValueError(f"layoutrel.{key} must be at least 0 and below 1")
+    if s["grid"] not in GRIDS:
+        raise ValueError(f"layoutrel.grid must be one of {GRIDS}, not {s['grid']!r}")
+    if s["grid"] == "field" and int(s["pairs"]) != 1:
+        raise ValueError("layoutrel.grid: field takes one slice pair per change (render's): set layoutrel.pairs: 1")
 
 
 def out_path(cfg, *parts):
@@ -404,6 +441,310 @@ def in_slice_bins(cfg, slices, zs):
     return {int(z): g for z, g in b[b["z"].isin(set(zs))].groupby("z")}
 
 
+# ----- grid field: render's cells on the intersection of the two slices' bounds ------------------------------------
+
+FIELD_CELLS = 8          # render's AdjustBlock.DEFAULT_NUM_COEFFICIENTS
+
+
+class Field:
+    """What the field grid reads once: the thumbnails (on the base values), the tile transforms and the slice rows."""
+
+    def __init__(self, cfg, slices):
+        from .zrelations import Thumbs
+        base = base_cfg(cfg)
+        self.thumbs = Thumbs(base)
+        self.geo, _ = patchsolve.geometry(base)
+        self.recs = {(int(r["z"]), r["tile"]): r for r in slices.to_dict("records")}
+        self.tiles_of = {int(z): sorted(g["tile"]) for z, g in slices.groupby("z")}
+
+    def tiles(self, z):
+        return [t for t in self.tiles_of.get(int(z), []) if self.thumbs.has(z, t) and (z, t) in self.geo]
+
+    def corrected(self, z, tile, shapes, R, level):
+        """(c, valid): the tile slice's thumbnail on the values the ``shapes`` give, times its in-slice level
+        (g, o), and where its 8-bit thumbnail is not clipped."""
+        from .zrelations import _seed, dithered, u_fields
+        r = self.recs[(z, tile)]
+        t8 = self.thumbs.raw8(z, tile)
+        row = self.thumbs.rows.loc[(z, tile)]
+        v = dithered(t8, float(row["p0_5"]), float(row["p99_5"]), _seed(z, tile))
+        f = u_fields((int(r["segment"]), tile), (int(r["height"]), int(r["width"])), t8.shape, self.thumbs.fields,
+                     shapes, R)
+        u = v if f is None else f[0] * v + f[1]
+        g, o = level
+        return (g * u + o).astype(np.float32), (t8 >= patchsolve.VALID[0]) & (t8 <= patchsolve.VALID[1])
+
+    def footprint(self, z, tile):
+        r = self.recs[(z, tile)]
+        return transforms.bbox(self.geo[(z, tile)], int(r["width"]), int(r["height"]))
+
+    def thumb_to_aligned(self, z, tile):
+        r = self.recs[(z, tile)]
+        t8 = self.thumbs.raw8(z, tile)
+        T = transforms.compose(self.geo[(z, tile)], thumb_to_tile(t8.shape, (int(r["height"]), int(r["width"]))))
+        return T, t8.shape
+
+
+def layer_bounds(field, z):
+    """(x0, y0, x1, y1) of a slice: the union of its tiles' footprints in the aligned volume (render's layer
+    bounds)."""
+    boxes = np.array([field.footprint(z, t) for t in field.tiles(z)])
+    return boxes[:, 0].min(), boxes[:, 1].min(), boxes[:, 2].max(), boxes[:, 3].max()
+
+
+def overlap_box(b1, b2, margin):
+    """(x0, y0, w, h): the intersection of two bounds, clipped by ``margin`` at its left and top edge when it is
+    wider and taller than twice the margin (as render clips it: the origin moves by the margin, the size shrinks by
+    it once); None when they do not intersect."""
+    x0, y0 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    w, h = min(b1[2], b2[2]) - x0, min(b1[3], b2[3]) - y0
+    if w <= 0 or h <= 0:
+        return None
+    if w > 2 * margin:
+        x0, w = x0 + margin, w - margin
+    if h > 2 * margin:
+        y0, h = y0 + margin, h - margin
+    return float(x0), float(y0), float(w), float(h)
+
+
+def composite(field, z, shapes, R, levels, origin, scale, size):
+    """(values, valid): the slice as one image on a canvas (aligned px = origin + scale x canvas px), every
+    canvas pixel from the tile whose edges are farthest (as render cuts between tiles), on the values the shapes and
+    the tiles' in-slice levels give; nearest pixel."""
+    import cv2
+    H, W = size
+    best = np.full((H, W), -np.inf, np.float32)
+    val = np.full((H, W), np.nan, np.float32)
+    ok = np.zeros((H, W), bool)
+    for t in field.tiles(z):
+        c, valid = field.corrected(z, t, shapes, R, levels.get(t, (1.0, 0.0)))
+        r = field.recs[(z, t)]
+        h, w = int(r["height"]), int(r["width"])
+        A, tshape = field.thumb_to_aligned(z, t)
+        Tt = thumb_to_tile(tshape, (h, w))
+        xt = Tt[0, 0] * np.arange(tshape[1]) + Tt[0, 2]
+        yt = Tt[1, 1] * np.arange(tshape[0]) + Tt[1, 2]
+        score = (np.minimum(yt + 0.5, h - 0.5 - yt)[:, None] + np.minimum(xt + 0.5, w - 0.5 - xt)[None, :])
+        M = A.copy()
+        M[:, 2] -= origin
+        M /= scale
+        warp = lambda a: cv2.warpAffine(np.ascontiguousarray(a), M, (W, H), flags=cv2.INTER_NEAREST, borderValue=0)
+        cov = warp(np.ones(tshape, np.float32)) > 0.5
+        sw = warp(score.astype(np.float32))
+        better = cov & (sw > best)
+        best[better] = sw[better]
+        val[better] = warp(c)[better]
+        ok[better] = warp(valid.astype(np.float32))[better] > 0.5
+    return val, ok
+
+
+RANSAC = {"iterations": 1000, "epsilon": 0.1, "min_ratio": 0.1, "min_inliers": 10}   # render's filter's settings
+
+
+def ransac_line(x, y, span, rng, iterations=1000, epsilon=0.1, min_ratio=0.1, min_inliers=10):
+    """render's RansacRegressionReduceFilter on one cell's pixel pairs (x old, y new): lines through two random
+    pairs, the one with most pairs within epsilon x span of it, then a least-squares line (y on x) through those
+    inliers; (gain, offset, inlier mask) or None when fewer than min_inliers or min_ratio of the pairs agree.
+    (render's values are 8-bit, 0-1; span is the c-scale range taken as 0-1.)"""
+    n = len(x)
+    if n < max(2, min_inliers):
+        return None
+    tol = epsilon * span
+    i = rng.integers(0, n, size=(iterations, 2))
+    dx = x[i[:, 1]] - x[i[:, 0]]
+    ok = np.abs(dx) > 1e-9
+    i, dx = i[ok], dx[ok]
+    if not len(i):
+        return None
+    a = (y[i[:, 1]] - y[i[:, 0]]) / dx
+    b = y[i[:, 0]] - a * x[i[:, 0]]
+    best, best_n = None, -1
+    sub = rng.choice(n, size=min(n, 4000), replace=False)        # count on a sample, the winner on all
+    for k in np.argsort(-np.array([np.count_nonzero(np.abs(y[sub] - (aa * x[sub] + bb)) <= tol)
+                                   for aa, bb in zip(a, b)]))[:20]:
+        m = np.count_nonzero(np.abs(y - (a[k] * x + b[k])) <= tol)
+        if m > best_n:
+            best, best_n = k, m
+    inl = np.abs(y - (a[best] * x + b[best])) <= tol
+    if inl.sum() < min_inliers or inl.mean() < min_ratio:
+        return None
+    # then as mpicbg's filter (maxTrust 3): refit and drop pairs further than 3 x the median error, until none goes
+    for _ in range(20):
+        gain, offset = np.polyfit(x[inl], y[inl], 1)
+        err = np.abs(y - (gain * x + offset))
+        keep = inl & (err <= 3.0 * np.median(err[inl]))
+        if keep.sum() == inl.sum() or keep.sum() < min_inliers:
+            break
+        inl = keep
+    gain, offset = np.polyfit(x[inl], y[inl], 1)
+    return float(gain), float(offset), inl
+
+
+def field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, margin, min_pairs):
+    """The two slices as one image each on their bounds' intersection, cut into FIELD_CELLS x FIELD_CELLS cells, a
+    line per cell as render's filter fits it (``ransac_line``): (cells DataFrame: cell, gain, offset (c2 ~ gain c1 +
+    offset), centre (the inliers' median c1), lo, hi (their lowest and highest c1: render's two matches), n
+    (inliers), n_total, rms; box (x0, y0, w, h, aligned px); the old image's p0.5 and p99.5 inside the box, taken as
+    render's 0-1). Cells with fewer than min_pairs pixel pairs are left out."""
+    b1, b2 = layer_bounds(field, z1), layer_bounds(field, z2)
+    box = overlap_box(b1, b2, margin)
+    if box is None:
+        return None, None, None
+    scale = float(np.median([field.recs[(z, t)]["width"] / field.thumbs.raw8(z, t).shape[1]
+                             for z in (z1, z2) for t in field.tiles(z)]))
+    origin = np.array([min(b1[0], b2[0]), min(b1[1], b2[1])])
+    size = (int(np.ceil((max(b1[3], b2[3]) - origin[1]) / scale)) + 1,
+            int(np.ceil((max(b1[2], b2[2]) - origin[0]) / scale)) + 1)
+    c1, ok1 = composite(field, z1, used, R, lv1, origin, scale, size)
+    c2, ok2 = composite(field, z2, base_shapes, R, lv2, origin, scale, size)
+    jj, ii = np.meshgrid(np.arange(size[1]), np.arange(size[0]))
+    xa, ya = origin[0] + scale * jj, origin[1] + scale * ii           # aligned position of each canvas pixel
+    x0, y0, w, h = box
+    inside = (xa >= x0) & (xa < x0 + w) & (ya >= y0) & (ya < y0 + h) & ok1 & ok2
+    cx = np.clip(np.floor((xa[inside] - x0) / w * FIELD_CELLS), 0, FIELD_CELLS - 1).astype(int)
+    cy = np.clip(np.floor((ya[inside] - y0) / h * FIELD_CELLS), 0, FIELD_CELLS - 1).astype(int)
+    cell = cy * FIELD_CELLS + cx
+    v1, v2 = c1[inside].astype(np.float64), c2[inside].astype(np.float64)
+    if not v1.size:
+        return None, None, None
+    scale01 = tuple(float(q) for q in np.percentile(v1, [0.5, 99.5]))
+    rng = np.random.default_rng(int(z2))
+    rows = []
+    for k in range(FIELD_CELLS * FIELD_CELLS):
+        sel = cell == k
+        if sel.sum() < min_pairs:
+            continue
+        x, y = v1[sel], v2[sel]
+        got = ransac_line(x, y, scale01[1] - scale01[0], rng, **RANSAC)
+        if got is None:
+            continue
+        gain, offset, inl = got
+        rms = float(np.sqrt(np.mean((y[inl] - gain * x[inl] - offset) ** 2)))
+        rows.append({"cell": k, "gain": gain, "offset": offset, "centre": float(np.median(x[inl])),
+                     "lo": float(x[inl].min()), "hi": float(x[inl].max()), "n": int(inl.sum()),
+                     "n_total": int(sel.sum()), "rms": rms})
+    return pd.DataFrame(rows), box, scale01
+
+
+def solve_field(cells, neighbour, lambda1, lambda2, s0, s1):
+    """(a, b, has) (FIELD_CELLS^2 arrays): the relation per cell, x1 = a x2 + b on [0, 1] values x = (c - s0) /
+    (s1 - s0) (render works on 8-bit images, 0-255 as 0-1; here the old image's p0.5-p99.5), and which cells had
+    data. ``field_to_c`` turns it into G, C on the c scale.
+
+    render's matcher on two coinciding images: an affine map (a x + b) per cell of each image, p (old) and q (new);
+    per cell with data two matches, p(x) = q(f(x)) at the low and the high end of the cell's range (f: the cell's
+    line, weight 1 each); 4-neighbour cells of each image tied by two matches at 0 and 1 (weight ``neighbour``
+    each); each map pulled towards a translation (its a to 1, lambda1) and towards no change (a to 1, b to 0,
+    lambda2), each pull lambda / (1 - lambda) of the cell's total match weight (the fixed point of render's
+    interpolated models: (1 - lambda) fit + lambda regulariser). All solved at once (least squares); the relation
+    is q followed by the inverse of p, per cell."""
+    import scipy.linalg
+    n = FIELD_CELLS * FIELD_CELLS
+    nb = patchgrid._neighbours(FIELD_CELLS)
+    span = max(float(s1 - s0), 1e-6)
+    has = np.zeros(n, bool)
+    A, b, w = [], [], []
+    idx = {"aP": 0, "bP": n, "aQ": 2 * n, "bQ": 3 * n}
+
+    def row(coefs, rhs, weight):
+        r = np.zeros(4 * n)
+        for k, v in coefs:
+            r[k] += v
+        A.append(r)
+        b.append(rhs)
+        w.append(weight)
+
+    for c in cells.itertuples():
+        i = int(c.cell)
+        has[i] = True
+        for c1 in (c.lo, c.hi):
+            x = (c1 - s0) / span
+            y = (c.gain * c1 + c.offset - s0) / span
+            row([(idx["aP"] + i, x), (idx["bP"] + i, 1.0), (idx["aQ"] + i, -y), (idx["bQ"] + i, -1.0)], 0.0, 1.0)
+    for side in ("P", "Q"):
+        a0, b0 = idx["a" + side], idx["b" + side]
+        for i, j in nb:
+            row([(b0 + i, 1.0), (b0 + j, -1.0)], 0.0, neighbour)                                      # at 0
+            row([(a0 + i, 1.0), (b0 + i, 1.0), (a0 + j, -1.0), (b0 + j, -1.0)], 0.0, neighbour)      # at 1
+    degree = np.bincount(nb.ravel(), minlength=n)
+    total = 2.0 * has + 2.0 * neighbour * degree
+    for side in ("P", "Q"):
+        a0, b0 = idx["a" + side], idx["b" + side]
+        for i in range(n):
+            w2 = lambda2 / (1.0 - lambda2) * total[i]
+            w1 = lambda1 / (1.0 - lambda1) * total[i]
+            row([(a0 + i, 1.0)], 1.0, w1 + w2)
+            row([(b0 + i, 1.0)], 0.0, w2)
+    sw = np.sqrt(np.asarray(w, float))
+    x = scipy.linalg.lstsq(np.asarray(A) * sw[:, None], np.asarray(b) * sw, lapack_driver="gelsy",
+                           check_finite=False)[0]
+    aP, bP, aQ, bQ = (x[k * n:(k + 1) * n] for k in range(4))
+    return aQ / aP, (bQ - bP) / aP, has
+
+
+def field_to_c(a, b0, s0, s1, R):
+    """(G, C): the relation x1 = a x2 + b0 on [0, 1] values as c1 = G (c2 - R) + R + C on the c scale."""
+    span = float(s1 - s0)
+    G = np.asarray(a, float)
+    C = G * (R - s0) + s0 + span * np.asarray(b0, float) - R
+    return G, C
+
+
+def field_on_tile(G, C, box, T, tile_shape, grid):
+    """The field map (FIELD_CELLS^2, bilinear between cell centres over the box, held beyond them) at the patch
+    centres of a tile (grid x grid) placed by T (tile px -> aligned): ((grid, grid) G, C)."""
+    h, w = tile_shape
+    xs = (np.arange(grid) + 0.5) * w / grid - 0.5
+    ys = (np.arange(grid) + 0.5) * h / grid - 0.5
+    X, Y = np.meshgrid(xs, ys)
+    p = transforms.apply(T, np.c_[X.ravel(), Y.ravel()])
+    x0, y0, bw, bh = box
+    Gf, Cf = G.reshape(FIELD_CELLS, FIELD_CELLS), C.reshape(FIELD_CELLS, FIELD_CELLS)
+    gx, gy = p[:, 0] - x0, p[:, 1] - y0
+    return (patchgrid.at_points(Gf, gx, gy, bh, bw).reshape(grid, grid),
+            patchgrid.at_points(Cf, gx, gy, bh, bw).reshape(grid, grid))
+
+
+def relate_field(cfg, field, z1, z2, seg2, used, base_shapes, R, in_slice):
+    """One layout change's relation on render's grid: ({tile: (G, C)} on each new tile's base values, the field
+    record (box, cells, maps), a record for relations.json), or None when the slices do not overlap."""
+    s = settings_of(cfg)
+    grid = int(cfg["overlaps"]["patch_grid"])
+    lv1 = inslice_levels(in_slice.get(z1), used, R, cfg)
+    lv2 = inslice_levels(in_slice.get(z2), base_shapes, R, cfg)
+    cells, box, scale01 = field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, float(s["margin_px"]),
+                                     int(s["min_pairs"]))
+    if cells is None or cells.empty:
+        return None
+    s0, s1 = scale01
+    a, b0, has = solve_field(cells, float(s["neighbour"]), float(s["lambda1"]), float(s["lambda2"]), s0, s1)
+    G, C = field_to_c(a, b0, s0, s1, R)
+    m = cells["centre"].to_numpy(float)
+    f = cells["gain"].to_numpy(float) * m + cells["offset"].to_numpy(float)
+    k = cells["cell"].to_numpy(int)
+    cells = cells.assign(before=f - m, after=G[k] * (f - R) + R + C[k] - m)
+    rel = {}
+    for t in field.tiles(z2):
+        r = field.recs[(z2, t)]
+        Gt, Ct = field_on_tile(G, C, box, field.geo[(z2, t)], (int(r["height"]), int(r["width"])), grid)
+        g, o = lv2.get(t, (1.0, 0.0))
+        rel[t] = (Gt * g, Gt * (g * R + o - R) + Ct)
+    applied = {t: compose(base_shapes.get((seg2, t)) or patchgrid.identity(grid), *rel[t])[1]
+               - (base_shapes.get((seg2, t)) or patchgrid.identity(grid))[1] for t in rel}
+    rec = {"pairs": [[int(z1), int(z2)]], "grid": "field", "box_aligned_px": [round(v, 1) for v in box],
+           "scale_0_1": [round(s0, 1), round(s1, 1)], "cells_with_data": int(has.sum()), "bins": int(len(cells)),
+           "tiles": list(rel), "patches_with_data": int(has.sum()),
+           "mismatch_robust_sd_raw": {"before": round(float(robust_sd(cells["before"])), 1),
+                                      "after": round(float(robust_sd(cells["after"])), 1)},
+           "mismatch_median_raw": {"before": round(float(np.median(cells["before"])), 1),
+                                   "after": round(float(np.median(cells["after"])), 1)},
+           "field_change_at_R_raw": [round(float(C.min()), 1), round(float(C.max()), 1)],
+           "field_gain": [round(float(G.min()), 4), round(float(G.max()), 4)],
+           "applied_shape_change_raw": {t: [round(float(v.min()), 1), round(float(v.max()), 1)]
+                                        for t, v in applied.items()}}
+    return rel, {"box": box, "G": G, "C": C, "has": has, "cells": cells}, rec
+
+
 def run(cfg):
     """Measure, solve and write the relations; returns {(segment, tile): (G, C)}."""
     check_settings(cfg)
@@ -417,14 +758,23 @@ def run(cfg):
     if not chs:
         log.warning("no layout change in the selected slices: nothing to relate")
     pairs_by_change = {c[1]: pair_list(slices, c, s["pairs"]) for c in chs}
-    bins = measure(cfg, slices, pairs_by_change)
+    field = s["grid"] == "field"
+    bins = None if field else measure(cfg, slices, pairs_by_change)
+    fld = Field(cfg, slices) if field else None
     in_slice = in_slice_bins(cfg, slices, {z for pl in pairs_by_change.values() for p in pl for z in p})
     tiles_of = {int(z): sorted(g["tile"]) for z, g in slices.groupby("z")}
     used = dict(base_shapes)            # the shapes in use so far: each later segment's composed once solved
-    relations, report, carried_all = {}, [], []
+    relations, report, carried_all, fields = {}, [], [], {}
     for z1c, z2c, seg1, seg2 in chs:
-        sub = bins[bins["change"] == z2c] if len(bins) else bins
-        got = relate(cfg, sub, pairs_by_change[z2c], tiles_of.get(z2c, []), seg2, used, base_shapes, R, in_slice)
+        if field:
+            got = relate_field(cfg, fld, z1c, z2c, seg2, used, base_shapes, R, in_slice)
+            if got is not None:
+                rel, fd, rec = got
+                fields[z2c] = fd
+                got = (rel, fd["cells"].assign(change=z2c), rec)
+        else:
+            sub = bins[bins["change"] == z2c] if len(bins) else bins
+            got = relate(cfg, sub, pairs_by_change[z2c], tiles_of.get(z2c, []), seg2, used, base_shapes, R, in_slice)
         if got is None:
             log.warning("change at z %d: no bins: the tiles of segment %d keep their shapes", z2c, seg2)
             continue
@@ -435,13 +785,21 @@ def run(cfg):
         rec = {"change": z2c, "segments": [seg1, seg2], **rec}
         report.append(rec)
         carried_all.append(cb)
-        log.info("change at z %d (segment %d -> %d): %d bins on %d of %d patches; mismatch at the centres (robust "
-                 "SD, raw) %.0f -> %.0f, median %.0f -> %.0f", z2c, seg1, seg2, len(cb), rec["patches_with_data"],
-                 len(rec["tiles"]) * grid * grid, *rec["mismatch_robust_sd_raw"].values(),
+        log.info("change at z %d (segment %d -> %d): %d bins on %d of %d %s; mismatch at the centres (robust SD, "
+                 "raw) %.0f -> %.0f, median %.0f -> %.0f", z2c, seg1, seg2, len(cb), rec["patches_with_data"],
+                 FIELD_CELLS ** 2 if field else len(rec["tiles"]) * grid * grid,
+                 "field cells" if field else "patches", *rec["mismatch_robust_sd_raw"].values(),
                  *rec["mismatch_median_raw"].values())
     write(cfg, relations, R, grid)
     out = out_path(cfg)
     out.mkdir(parents=True, exist_ok=True)
+    if fields:
+        keys = sorted(fields)
+        atomic_write(out / "fields.npz", lambda f: np.savez(
+            f, change=np.array(keys, int), box=np.array([fields[k]["box"] for k in keys], float),
+            G=np.array([fields[k]["G"].reshape(FIELD_CELLS, FIELD_CELLS) for k in keys]),
+            C=np.array([fields[k]["C"].reshape(FIELD_CELLS, FIELD_CELLS) for k in keys]),
+            has=np.array([fields[k]["has"].reshape(FIELD_CELLS, FIELD_CELLS) for k in keys]), R=np.float64(R)))
     if carried_all:
         atomic_write(out / "bins.csv", lambda p: pd.concat(carried_all, ignore_index=True).to_csv(
             p, index=False, float_format="%.8g"))

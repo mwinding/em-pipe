@@ -253,6 +253,13 @@ layoutrel:                   # an 8 x 8 map per tile of each later tile layout, 
   smooth: 0.5                # neighbouring patches equal, relative to one patch's data (render's, halved: the old
                              # side is held fixed)
   pull: 0.005                # each patch pulled to no change, relative to all its relations (render's 0.01, halved)
+  grid: tile                 # tile: the cells are each new tile's patches, a map fitted per tile | field: render's,
+                             # 8 x 8 cells on the intersection of the two slices' bounds, one map that every new tile
+                             # takes its part of (pairs 1; smooth and pull not used, the four below are)
+  margin_px: 200             # field: the intersection clipped by this many aligned px at its left and top (render's)
+  neighbour: 1.0             # field: neighbouring cells tied, relative to a cell pair (render: as strong)
+  lambda1: 0.01              # field: each cell's map pulled towards a translation (render's)
+  lambda2: 0.01              # field: and towards no change (render's)
 
 kfshading:                   # flat-field and within-tile shapes at keyframes along z, interpolated (in testing)
   enabled: false             # true: replaces the per-segment flat-field and shapes in intensity, zrelations,

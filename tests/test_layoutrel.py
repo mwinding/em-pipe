@@ -174,6 +174,34 @@ def step(err, z, gap, length):
     return float(np.nanmean(np.abs(after - before)))
 
 
+def seams(cfg_path, segments=(1, 2)):
+    """Per slice of the segments, the two tiles' values (as ``corrected``, before the median) where they overlap:
+    the mean over slices of the median |c_a - c_b| along the overlap, and of the median |difference - its median|
+    (a seam that varies along its length)."""
+    cfg = load_config(cfg_path)
+    shapes, R = patchgrid.load(cfg)
+    bal = intensity.balanced_scale(cfg).set_index(["z", "tile"])
+    level, spread = [], []
+    for z in range(N * len(LAYOUTS)):
+        seg = segment_of(z)
+        if seg not in segments:
+            continue
+        vals = {}
+        for tile, (u, (x0, y0, h, w)) in observed(z).items():
+            sg, sc = shapes.get((seg, tile), patchgrid.identity(GRID))
+            ys, xs = np.arange(h), np.arange(w)
+            u2 = patchgrid.on_grid(sg, ys, xs, h, w) * (u - R) + R + patchgrid.on_grid(sc, ys, xs, h, w)
+            g, o = bal.loc[(z, tile), ["g", "o"]]
+            full = np.full((H, W), np.nan)
+            full[y0:y0 + h, x0:x0 + w] = g * u2 + o
+            vals[tile] = full
+        a, b = vals.values()
+        d = (a - b)[np.isfinite(a) & np.isfinite(b)]
+        level.append(np.median(np.abs(d)))
+        spread.append(np.median(np.abs(d - np.median(d))))
+    return float(np.mean(level)), float(np.mean(spread))
+
+
 # ----- parts ---------------------------------------------------------------------------------------------------
 
 def test_changes_and_pairs():
@@ -369,6 +397,91 @@ def test_off_by_default_and_settings_checked(tmp_path):
         bad = synth.write_config(tmp_path / "bad.yaml", tmp_path, tmp_path / "out", old_defaults=False, **sections)
         errors, _ = preflight.combinations(load_config(bad))
         assert any(msg in m for m in errors), (extra, errors)
+    for extra, msg in (({"grid": "fields"}, "grid must be one of"), ({"grid": "field", "pairs": 2}, "one slice pair"),
+                       ({"lambda1": 1.0}, "below 1")):
+        bad = synth.write_config(tmp_path / "bad.yaml", tmp_path, tmp_path / "out", old_defaults=False,
+                                 layoutrel={"enabled": True, **extra}, overlaps={"enabled": True, "patch_grid": 8})
+        errors, _ = preflight.combinations(load_config(bad))
+        assert any(msg in m for m in errors), (extra, errors)
+
+
+# ----- grid: field (render's cells on the intersection of the two slices' bounds) ------------------------------
+
+def test_overlap_box_is_clipped_at_its_left_and_top_as_render_does():
+    assert layoutrel.overlap_box((0, 0, 1000, 800), (100, 50, 1200, 900), 200) == (300.0, 250.0, 700.0, 550.0)
+    assert layoutrel.overlap_box((0, 0, 300, 300), (0, 0, 300, 300), 200) == (0.0, 0.0, 300.0, 300.0)
+    assert layoutrel.overlap_box((0, 0, 10, 10), (20, 20, 30, 30), 0) is None
+
+
+def test_solve_field_gives_the_relation_of_q_to_p():
+    """Two coinciding 8 x 8 grids, cells related by a known affine (smooth across the grid): with hardly any
+    neighbour ties or pulls the relation is the cells' own; with render's (ties as strong as a cell pair, both sides
+    free, 1 % pulls) it keeps the pattern and draws its ends in a little."""
+    n = layoutrel.FIELD_CELLS
+    yy, xx = np.mgrid[0:n, 0:n] / (n - 1) - 0.5
+    g = np.exp(0.03 * xx).ravel()                               # c2 = g c1 + o: the new image against the old
+    o = (600 * yy - 400 * xx).ravel() - (g - 1) * R0
+    s0, s1 = R0 - 8000, R0 + 8000
+    cells = pd.DataFrame({"cell": np.arange(n * n), "gain": g, "offset": o, "centre": R0, "lo": R0 - 5000.0,
+                          "hi": R0 + 5000.0})
+    # (some pull is needed: p = q = 0 meets every match, the pulls towards no change fix the maps' common scale)
+    a, b, has = layoutrel.solve_field(cells, 1e-8, 1e-6, 1e-6, s0, s1)
+    G, C = layoutrel.field_to_c(a, b, s0, s1, R0)
+    np.testing.assert_allclose(G, 1 / g, rtol=1e-4)            # c1 = (c2 - o) / g
+    np.testing.assert_allclose(C, (R0 - o) / g - R0, atol=0.5)
+    assert has.all()
+    a, b, _ = layoutrel.solve_field(cells, 1.0, 0.01, 0.01, s0, s1)
+    G, C = layoutrel.field_to_c(a, b, s0, s1, R0)
+    want = (R0 - o) / g - R0
+    assert np.corrcoef(want, C)[0, 1] > 0.98 and 0.5 < np.polyfit(want, C, 1)[0] <= 1.02
+
+
+def test_field_on_tile_samples_the_field_at_the_tile_patch_centres():
+    n = layoutrel.FIELD_CELLS
+    C = np.arange(n * n, dtype=float)
+    G = np.ones(n * n)
+    box = (100.0, 50.0, 800.0, 400.0)                           # cells of 100 x 50 px
+    # a tile covering exactly the box: its 8 x 8 patch centres are the cell centres
+    Gt, Ct = layoutrel.field_on_tile(G, C, box, transforms.translation(100, 50), (400, 800), 8)
+    np.testing.assert_allclose(Ct, C.reshape(n, n), atol=1e-9)
+    # the right half of the box as a tile of its own: its patch centres fall between the cells' (bilinear)
+    Gt, Ct = layoutrel.field_on_tile(G, C, box, transforms.translation(500, 50), (400, 400), 8)
+    assert Ct[0, 0] == pytest.approx(4 - 0.25) and Ct[0, -1] == pytest.approx(7.0)
+
+
+def test_field_grid_takes_out_the_steps_and_keeps_the_seams(run, tmp_path):
+    """render's grid (one map over the field, every new tile its part of it; a RANSAC line per cell, as render's
+    filter): the steps at both changes fall, near and far, with weak ties and with render's; where the new tiles
+    overlap they agree better than the maps fitted per tile (grid tile at render's weights), whose seams vary along
+    their length."""
+    tmp, out, off, on = run
+    weak = config(tmp_path, out, "weak.yaml", enabled=True, output="weak", grid="field", neighbour=0.05)
+    fcfg = config(tmp_path, out, "field.yaml", enabled=True, output="field", grid="field")
+    tcfg = config(tmp_path, out, "tile.yaml", enabled=True, output="tile")
+    for c in (weak, fcfg, tcfg):
+        assert layoutrel.main(["--config", str(c)]) == 0
+    # with weak ties the mechanism alone: the field map at the first change is layout 1's shading taken back out
+    with np.load(out / "work" / "layoutrel" / "weak" / "fields.npz") as f:
+        box, Cf = f["box"][0], f["C"][0]
+    n = layoutrel.FIELD_CELLS
+    cx = box[0] + (np.arange(n) + 0.5) * box[2] / n - 0.5
+    cy = box[1] + (np.arange(n) + 0.5) * box[3] / n - 0.5
+    want = -shade(1)[np.clip(np.rint(cy).astype(int), 0, H - 1)][:, np.clip(np.rint(cx).astype(int), 0, W - 1)]
+    tissue = cx < 60                                            # the resin columns at the right left out
+    assert np.corrcoef(Cf[:, tissue].ravel(), want[:, tissue].ravel())[0, 1] > 0.9
+    e_off, e_weak, e_field = corrected(off), corrected(weak), corrected(fcfg)
+    for zc in (N, 2 * N):
+        for gap in (0, 4):
+            before, w_, r_ = (step(e, zc, gap, 3) for e in (e_off, e_weak, e_field))
+            assert w_ < 0.25 * before and r_ < 0.35 * before, (zc, gap, before, w_, r_)
+    s_off, s_field, s_tile = seams(off), seams(fcfg), seams(tcfg)
+    assert s_field[0] < 0.8 * s_tile[0] and s_field[1] < 0.8 * s_tile[1], (s_off, s_field, s_tile)
+    info = json.loads((out / "work" / "layoutrel" / "field" / "relations.json").read_text())
+    rec = info["changes"][0]
+    assert rec["grid"] == "field" and rec["cells_with_data"] > 50
+    assert rec["mismatch_robust_sd_raw"]["after"] < 0.5 * rec["mismatch_robust_sd_raw"]["before"]
+    with np.load(out / "work" / "layoutrel" / "field" / "fields.npz") as f:
+        assert list(f["change"]) == [N, 2 * N] and f["G"].shape == (2, 8, 8)
 
 
 def test_zrelations_output_keeps_its_own_files_and_the_old_identity(tmp_path):
