@@ -17,7 +17,8 @@ Grey levels of a tile slice: raw values (destreaked when enabled), divided by th
 (``shading``), with ``patchgrid`` mapped by the tile position's within-tile shape, then scaled by its
 window lo-hi from intensity/levels.csv (with patchgrid all three as one gain and one offset field
 per tile slice). With ``patchsolve`` the shape is the tile slice's own (patchsolve's maps, per (z, tile)) in
-place of the tile position's. ``run`` refuses when the flat-fields, shapes or patch maps on disk are not the ones
+place of the tile position's; with ``layoutrel`` the tile position's shape has its layout's relation composed in
+(``patchgrid.load``). ``run`` refuses when the flat-fields, shapes or patch maps on disk are not the ones
 init planned with (re-solved, or switched off): re-run init with --overwrite.
 
 Geometry: output pixel (row i, col j) at downsample f is the mean of the aligned pixels
@@ -52,7 +53,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from . import elastic, omezarr, patchgrid, patchsolve, shading, tilesolve, transforms
+from . import elastic, layoutrel, omezarr, patchgrid, patchsolve, shading, tilesolve, transforms
 from .cli import atomic_write, base_parser, my_chunks, setup, task_info
 from .config import deep_merge, get, removed_note, step_path
 from .slices import StackCache, load_slices, voxel_size_nm, z_values
@@ -397,6 +398,9 @@ def plan_meta(cfg):
     if ps is not None:   # likewise: per-slice patch maps (in place of the per-segment shapes) only when on
         patchsolve.load(cfg)
         meta["patchsolve"] = ps
+    lr = layoutrel.digest(cfg)
+    if lr is not None:   # likewise: the layout relations composed into the shapes (in patchgrid's digest too)
+        meta["layoutrel"] = lr
     warps = _warps_for(tilesolve.load_warps(cfg), zs)
     if warps:   # likewise only when there are any
         meta["local_warps"] = warps
@@ -558,7 +562,7 @@ def _append(cfg, s, plan, old, root, wdir):
     merged = pd.concat([old_plan[old_plan["z"].isin(kept_z)], new], ignore_index=True)[list(plan.columns)]
     merged = merged.sort_values(["z", "tile"], kind="stable").reset_index(drop=True)
 
-    meta = {k: v for k, v in old.items() if k not in ("digest", "created", "patchgrid", "patchsolve")}
+    meta = {k: v for k, v in old.items() if k not in ("digest", "created", "patchgrid", "patchsolve", "layoutrel")}
     meta.update(shape=[len(planes), *old["shape"][1:]], settings=s, destreak=_destreak_settings(cfg),
                 shading=shading.digest(cfg), elastic=fields, planes=planes)
     _check_references(cfg, plan, meta["destreak"])
@@ -570,6 +574,9 @@ def _append(cfg, s, plan, old, root, wdir):
     if ps is not None:
         patchsolve.load(cfg)
         meta["patchsolve"] = ps
+    lr = layoutrel.digest(cfg)
+    if lr is not None:
+        meta["layoutrel"] = lr
     meta.pop("local_warps", None)
     warps = _warps_for(tilesolve.load_warps(cfg), merged["z"])
     if warps:
@@ -608,11 +615,12 @@ def plane_meta(cfg, old_meta, f, **settings):
     corrected values, so a plan that kept the old volume's corrections would misrender them.
     settings: render settings to override (e.g. clahe)."""
     w, h = old_meta["canvas_size_xy"]
-    meta = {k: v for k, v in old_meta.items() if k not in ("patchgrid", "patchsolve")}
+    meta = {k: v for k, v in old_meta.items() if k not in ("patchgrid", "patchsolve", "layoutrel")}
     meta.update({"downsample": f, "shape": [1, math.ceil(h / f), math.ceil(w / f)],
                  "settings": {**old_meta["settings"], "downsample": f, **settings},
                  "destreak": _destreak_settings(cfg), "shading": shading.digest(cfg)})
-    for name, d in (("patchgrid", patchgrid.digest(cfg)), ("patchsolve", patchsolve.digest(cfg))):
+    for name, d in (("patchgrid", patchgrid.digest(cfg)), ("patchsolve", patchsolve.digest(cfg)),
+                    ("layoutrel", layoutrel.digest(cfg))):
         if d is not None:
             meta[name] = d
     return meta
@@ -962,7 +970,8 @@ def run(cfg, task_id, num_tasks, overwrite=False):
     # Every task reads the fields and shapes from disk: they must be the ones init planned with (the
     # levels were solved for them, and slabs already done keep their markers).
     changed = [k for k, d in (("shading", shading.digest(cfg)), ("patchgrid", patchgrid.digest(cfg)),
-                              ("patchsolve", patchsolve.digest(cfg))) if d != meta.get(k)]
+                              ("patchsolve", patchsolve.digest(cfg)), ("layoutrel", layoutrel.digest(cfg)))
+               if d != meta.get(k)]
     if changed:
         raise ValueError(f"{' and '.join(changed)} changed since {meta_path} was written (re-solved, or "
                          "switched on or off): re-run init with --overwrite")

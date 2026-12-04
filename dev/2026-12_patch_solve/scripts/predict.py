@@ -10,10 +10,12 @@ segment, seam steps and slice-to-slice flicker, for the final volume's levels an
 A slice as render would write it, at the thumbnails' scale (16 aligned px per pixel): every tile's preview
 thumbnail (uint8, autoscaled per tile slice; dithered within its grey levels as the zrelations step does) is
 flat-fielded and given its within-tile shape (the final: patchgrid's per segment; a variant: patchsolve's per
-slice, or kfshading's keyframed flat-field and shape at the slice), put through the tile slice's window (lo, hi) to
+slice, kfshading's keyframed flat-field and shape at the slice, or patchgrid's per segment with layoutrel's relation
+composed in), put through the tile slice's window (lo, hi) to
 greys 0-255 (rounded, clipped), and placed on the volume's canvas with the final render plan's transforms, each pixel
 from the tile whose edges are farthest (blend: cut), rotated as stored. Not modelled: decurtaining (stripes, not
-levels) and align's elastic fields. A variant is a config with patchsolve.enabled or kfshading.enabled; --keyframes
+levels) and align's elastic fields. A variant is a config with patchsolve.enabled, kfshading.enabled or
+layoutrel.enabled; --keyframes
 NAME=PATH a kfshading keyframes.npz (e.g. from dev/2026-12_keyframed_shading/scripts/keyframe_check.py) applied with
 the final's levels (what the keyframed corrections change before any window is set anew).
 
@@ -65,8 +67,8 @@ from scipy import ndimage
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from pipeline import (intensity, kfshading, patchgrid, patchsolve, refmask, refstats, render, shading,  # noqa: E402
-                      transforms)
+from pipeline import (intensity, kfshading, layoutrel, patchgrid, patchsolve, refmask, refstats, render,  # noqa: E402
+                      shading, transforms)
 from pipeline.config import load_config  # noqa: E402
 from pipeline.preview import thumb_to_tile  # noqa: E402
 from pipeline.slices import load_slices  # noqa: E402
@@ -473,7 +475,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--final", required=True, help="the config the final volume was rendered with")
     p.add_argument("--variant", action="append", default=[], metavar="NAME=CONFIG",
-                   help="a config with patchsolve.enabled (solved) or kfshading.enabled (keyframes estimated)")
+                   help="a config with patchsolve.enabled (solved), kfshading.enabled (keyframes estimated) or "
+                   "layoutrel.enabled (relations solved)")
     p.add_argument("--keyframes", action="append", default=[], metavar="NAME=NPZ",
                    help="kfshading keyframes applied with the final's config and levels")
     p.add_argument("--far", default="48:48,150:150", help="far windows GAP:LEN (comma-separated; empty: none)")
@@ -521,8 +524,8 @@ def main(argv=None):
     for spec in args.variant:
         name, _, path = spec.partition("=")
         cfg_v = load_config(path)
-        if not (patchsolve.enabled(cfg_v) or kfshading.enabled(cfg_v)):
-            sys.exit(f"{path}: neither patchsolve.enabled nor kfshading.enabled")
+        if not (patchsolve.enabled(cfg_v) or kfshading.enabled(cfg_v) or layoutrel.enabled(cfg_v)):
+            sys.exit(f"{path}: none of patchsolve.enabled, kfshading.enabled, layoutrel.enabled")
         bal_v = intensity.balanced_scale(cfg_v)
         kf_v = kfshading.load(cfg_v)[0] if kfshading.enabled(cfg_v) else None
         ver_v = Version(name, cfg_v, pd.DataFrame(columns=["z", "tile", "lo", "hi"]),

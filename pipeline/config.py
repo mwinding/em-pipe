@@ -38,8 +38,8 @@ DEFAULTS = {
     # string, e.g. "04:00:00"), partition, gres. Unset keys keep the #SBATCH defaults of slurm/<step>.sbatch (partition: SBATCH_PARTITION
     # from slurm/site.sh, else the cluster's default).
     # Jobs: check, preview, preview_merge, refmask, refmask_merge, stitch, stitch_merge, align, align_solve,
-    # shading, overlaps, overlaps_merge, patchgrid, zrelations, zrelations_merge, patchsolve, patchsolve_solve,
-    # refstats, refstats_merge, intensity,
+    # shading, overlaps, overlaps_merge, patchgrid, layoutrel, zrelations, zrelations_merge, patchsolve,
+    # patchsolve_solve, refstats, refstats_merge, intensity,
     # render_init, render, pyramid (one job per scale), export.
     "slurm": {
         "mail_user": None,          # sbatch --mail-user (failure mails); null: Slurm's default
@@ -60,17 +60,17 @@ DEFAULTS = {
 }
 
 # Step modules, in pipeline order; each has a DEFAULTS section of the same name.
-STEPS = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "kfshading",
+STEPS = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "layoutrel", "kfshading",
          "zrelations", "patchsolve", "refstats", "intensity",
          "destreak",
          "render", "pyramid", "export", "precomputed", "upload", "serve", "movie")
 # run_pipeline.sh's steps, in its order (quality: tools/slice_quality.py; summary: tools/qc_summary.py)
-STEPS_IN_ORDER = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "zrelations",
-                  "patchsolve", "refstats", "intensity", "render", "pyramid", "export", "quality", "summary",
-                  "precomputed", "upload")
+STEPS_IN_ORDER = ("check", "preview", "refmask", "stitch", "align", "shading", "overlaps", "patchgrid", "layoutrel",
+                  "zrelations", "patchsolve", "refstats", "intensity", "render", "pyramid", "export", "quality",
+                  "summary", "precomputed", "upload")
 JOBS = ("check", "preview", "preview_merge", "refmask", "refmask_merge", "stitch", "stitch_merge", "align",
-        "align_solve", "shading", "overlaps", "overlaps_merge", "patchgrid", "zrelations", "zrelations_merge",
-        "patchsolve", "patchsolve_solve", "refstats",
+        "align_solve", "shading", "overlaps", "overlaps_merge", "patchgrid", "layoutrel", "zrelations",
+        "zrelations_merge", "patchsolve", "patchsolve_solve", "refstats",
         "refstats_merge", "intensity",
         "render_init", "render", "pyramid", "export", "slice_quality",
         "slice_quality_merge", "qc_summary", "precomputed_init",

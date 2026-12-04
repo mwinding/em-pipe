@@ -351,6 +351,36 @@ def test_patchsolve_off_leaves_the_plan_digest_and_on_applies_each_tile_slices_m
     assert changed.size > 500 and abs(np.median(changed) - expect) < 2
 
 
+def test_layoutrel_off_leaves_the_plan_digest_and_on_applies_the_composed_shape(truth, full, tmp_path):
+    """layoutrel off, whatever its other settings: the plan and its digest are those of before the step existed. On:
+    render applies the tile position's shape with the layout relation composed in (scaled to mean change 0 over the
+    tile), so a relation raising the left half of a tile and lowering its right half does that in every plane."""
+    from pipeline import layoutrel, patchgrid
+    cfg, out = _setup(tmp_path / "off", truth, layoutrel={"enabled": False, "pairs": 3, "output": "x"})
+    meta, _ = render.plan_meta(render_cfg(cfg))
+    assert "layoutrel" not in meta and meta["digest"] == _meta(full[0])["digest"]
+
+    cfg, out = _setup(tmp_path / "on", truth, patchgrid={"enabled": True}, layoutrel={"enabled": True})
+    shapes = {(0, t): patchgrid.identity(2) for t in ("0-0", "0-1", "1-0", "1-1")}
+    patchgrid.write_shapes(out / "work" / "patchgrid" / "shapes.npz", shapes, 30000.0, 2)
+    C = np.array([[1500.0, -1500.0], [1500.0, -1500.0]])
+    (out / "work" / "layoutrel").mkdir(parents=True)
+    np.savez(out / "work" / "layoutrel" / "relations.npz", segment=np.array([0]), tile=np.array(["0-1"]),
+             G=np.ones((1, 2, 2)), C=C[None], R=np.float64(30000.0), grid=np.int64(2))
+    _render(cfg)
+    meta = _meta(out)
+    assert meta["layoutrel"] == layoutrel.digest(render_cfg(cfg)) and meta["patchgrid"] == patchgrid.digest(render_cfg(cfg))
+    diff = _read(out).astype(int) - full[1].astype(int)
+    expect = 1500.0 * 255 / (GAIN["0-1"] * (HI - LO))
+    up, down = diff[diff > 2], diff[diff < -2]
+    assert up.size > 500 and down.size > 500
+    # bilinear between the patch centres: the full change in the outer quarters, a ramp between them
+    assert abs(np.percentile(up, 90) - expect) < 3 and abs(np.percentile(down, 10) + expect) < 3
+    # every plane alike (a relation holds for the whole layout)
+    per_plane = [(d > 2).sum() for d in diff]
+    assert min(per_plane) > 0.5 * max(per_plane)
+
+
 def render_cfg(path):
     from pipeline.config import load_config
     return load_config(path)

@@ -240,6 +240,20 @@ patchgrid:                   # within-tile brightness shapes per tile position a
   gain_cnr_min: 8.0          # bins with less contrast than this (resin) give no gain equation (8 for 2x2 tiles of ~13k px)
   reference: null            # R, the raw intensity at which the shapes' change c is defined; null: the median bin centre
 
+layoutrel:                   # an 8 x 8 map per tile of each later tile layout, from the slices either side of the
+                             # layout change, applied to the whole layout and chained (after render's
+                             # OcellarCrossZIntensityCorrection; in testing)
+  enabled: false             # true: composed with the patchgrid shapes in zrelations, intensity, refstats and render
+                             # (give zrelations and refstats their own output); needs patchgrid
+  output: null               # a variant's name: its relations in work/layoutrel/<output>/
+  pairs: 1                   # slice pairs per change: 1 (render's: the last slice before, the first after) | k: also
+                             # the pairs k - 1 slices further out on both sides, pooled
+  min_pairs: 500             # thumbnail pixel pairs a bin (patch of the old tile, patch of the new) needs
+  reject: 3.0                # pairs further than this many robust sigmas off a bin's line are dropped
+  smooth: 0.5                # neighbouring patches equal, relative to one patch's data (render's, halved: the old
+                             # side is held fixed)
+  pull: 0.005                # each patch pulled to no change, relative to all its relations (render's 0.01, halved)
+
 kfshading:                   # flat-field and within-tile shapes at keyframes along z, interpolated (in testing)
   enabled: false             # true: replaces the per-segment flat-field and shapes in intensity, zrelations,
                              # refstats and render (after Janelia render's emshading keyframes); needs shading
@@ -253,6 +267,7 @@ zrelations:                  # each tile against itself in the next slices (for 
                              # run_pipeline.sh runs it after patchgrid when intensity.balance_z_distance > 0
   min_tissue: 0.05           # fraction of the thumbnail that must be tissue in both slices
   chunk_slices: 100          # selected z per array-task chunk
+  output: null               # a variant's name: its relations in work/zrelations/<output>/ (e.g. with layoutrel)
 
 patchsolve:                  # every tile's patches a gain and offset per slice, solved over the whole run (in testing)
   enabled: false             # true: replaces the per-segment patchgrid shapes and intensity's tile balance (and
@@ -434,8 +449,8 @@ movie:                       # fly-through MP4 (python -m pipeline.movie; sbatch
 # string, e.g. "04:00:00"), partition, gres. Unset keys keep the #SBATCH defaults of slurm/<step>.sbatch (partition: SBATCH_PARTITION
 # from slurm/site.sh, else the cluster's default).
 # Jobs: check, preview, preview_merge, refmask, refmask_merge, stitch, stitch_merge, align, align_solve, shading,
-# overlaps, overlaps_merge, patchgrid, zrelations, zrelations_merge, patchsolve, patchsolve_solve, refstats,
-# refstats_merge, intensity,
+# overlaps, overlaps_merge, patchgrid, layoutrel, zrelations, zrelations_merge, patchsolve, patchsolve_solve,
+# refstats, refstats_merge, intensity,
 # render_init, render, pyramid (one job per scale, each with this array size), export, slice_quality,
 # slice_quality_merge, qc_summary, precomputed_init, precomputed, precomputed_verify, upload, upload_finish.
 slurm:

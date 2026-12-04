@@ -32,6 +32,7 @@ JOBS = {
     "refmask": (2, 8, 20), "refmask_merge": (2, 8, None),
     "stitch": (8, 32, 30), "stitch_merge": (2, 8, None), "align": (8, 16, 40), "align_solve": (4, 32, None),
     "shading": (2, 16, None), "overlaps": (2, 8, 40), "overlaps_merge": (2, 16, None), "patchgrid": (4, 16, None),
+    "layoutrel": (2, 16, None),
     "zrelations": (2, 8, 30), "zrelations_merge": (2, 16, None), "patchsolve": (2, 8, 40), "patchsolve_solve": (8, 48, None),
     "refstats": (4, 32, 40), "refstats_merge": (2, 8, None), "intensity": (2, 16, None),
     "render_init": (2, 16, None), "render": (8, 64, 30), "pyramid": (4, 8, 20), "export": (4, 24, None),
@@ -49,7 +50,7 @@ PER_PLANE = {"render": 18, "pyramid": 4, "precomputed": 70, "upload": 26}
 DESTREAK_PER_GPX = 135       # render with decurtaining from a reference: added per 10^9 raw pixels
 REFSTATS_PER_GPX = (220, 310)   # per 10^9 pixels of the sampled tile slices: plain, with decurtaining
 FIXED_HOURS = {"check": 2, "preview_merge": 1, "refmask_merge": 1, "stitch_merge": 1, "align_solve": 2, "shading": 1,
-               "overlaps_merge": 1, "patchgrid": 1, "zrelations_merge": 1, "patchsolve_solve": 2, "refstats_merge": 1,
+               "overlaps_merge": 1, "patchgrid": 1, "layoutrel": 1, "zrelations_merge": 1, "patchsolve_solve": 2, "refstats_merge": 1,
                "intensity": 1,
                "render_init": 1, "export": 2, "slice_quality_merge": 2, "qc_summary": 1,
                "precomputed_init": 1, "precomputed_verify": 2, "upload_finish": 2}

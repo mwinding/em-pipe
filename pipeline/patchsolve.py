@@ -200,8 +200,9 @@ def overlapping(box_a, box_b):
 # ----- measuring the ties ------------------------------------------------------------------------------------
 
 def pair_bins(a, b, Ta, Tb, shape_a, shape_b, grid, min_pairs, reject):
-    """Rows (dicts: p1, p2, gain, offset, n, n_total, rms, cnr, centre, tissue) of the bins between tile slice b
-    (the earlier slice, side 1) and tile slice a (the later, side 2), u_a ~ gain u_b + offset.
+    """Rows (dicts: p1, p2, gain, offset, n, n_total, rms, cnr, centre, tissue, x1, y1, x2, y2) of the bins between
+    tile slice b (the earlier slice, side 1) and tile slice a (the later, side 2), u_a ~ gain u_b + offset; x, y: the
+    bin's mean tile px on each side.
 
     a, b: (u, valid, tissue) thumbnail arrays of each; Ta, Tb: tile px -> aligned; shape_*: (height, width) of the
     tiles. Every thumbnail pixel of a is paired with b's pixel nearest to the same aligned place; pairs where
@@ -240,7 +241,10 @@ def pair_bins(a, b, Ta, Tb, shape_a, shape_b, grid, min_pairs, reject):
         gain, offset, n, rms, cnr = rel
         rows.append({"p1": int(k // (grid * grid)), "p2": int(k % (grid * grid)), "gain": gain, "offset": offset,
                      "n": n, "n_total": int(len(sel)), "rms": rms, "cnr": cnr, "centre": float(np.median(u1[sel])),
-                     "tissue": float(tis[sel].mean())})
+                     "tissue": float(tis[sel].mean()),
+                     # the bin's mean tile px on either side (not in TIE_COLUMNS; layoutrel carries bins with them)
+                     "x1": float(pb[sel, 0].mean()), "y1": float(pb[sel, 1].mean()),
+                     "x2": float(pa[sel, 0].mean()), "y2": float(pa[sel, 1].mean())})
     return rows
 
 

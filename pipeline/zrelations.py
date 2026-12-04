@@ -24,10 +24,11 @@ steps (~2-3 display greys on A1001). Pairs with less than ``min_tissue`` of the 
 slices are left out. The same relation on the raw thumbnail values (no flat-field, no shape) is kept as
 gain_raw, offset_raw, centre_raw for comparison.
 
-    run   (array over z-chunks of ``chunk_slices``): work/zrelations/chunks/chunk_<z0>-<z1>.csv, each with
-          a .json of what it was measured from (settings, distance, thumbnails, shading, patchgrid)
-    merge: work/zrelations/relations.csv (COLUMNS), relations.json (distance, settings, the shading and
-           patchgrid in use) and qc/zrelations.png
+    run   (array over z-chunks of ``chunk_slices``): work/zrelations[/<output>]/chunks/chunk_<z0>-<z1>.csv, each
+          with a .json of what it was measured from (settings, distance, thumbnails, shading, patchgrid)
+    merge: work/zrelations[/<output>]/relations.csv (COLUMNS), relations.json (distance, settings, the shading
+           and patchgrid in use) and qc/zrelations[_<output>].png
+``output``: a variant's name, so a config measured on other values (e.g. with layoutrel) keeps its own relations.
 
 Cheap (thumbnails only, ~0.1 s per tile slice): one task handles A1001 (487 slices x 9 tiles) in minutes;
 35h- and 37i-sized runs (~18,000 slices) are spread over an array.
@@ -50,7 +51,7 @@ import pandas as pd  # noqa: E402
 
 from . import background, patchgrid, shading  # noqa: E402
 from .cli import atomic_write, base_parser, my_chunks, setup, task_info  # noqa: E402
-from .config import deep_merge, qc_path, step_dir, step_path  # noqa: E402
+from .config import deep_merge, qc_path, step_path  # noqa: E402
 from .preview import TILE_COLORS, chunk_name, z_chunks  # noqa: E402
 from .slices import load_slices  # noqa: E402
 
@@ -60,8 +61,27 @@ DEFAULTS = {
     "zrelations": {
         "min_tissue": 0.05,     # fraction of the thumbnail that must be tissue in both slices for a relation
         "chunk_slices": 100,    # selected z per array-task chunk (fixed blocks of global z)
+        # a variant's name: its relations in work/zrelations/<output>/ (e.g. measured on another layoutrel's values,
+        # next to the base config's); intensity reads them there
+        "output": None,
     },
 }
+SETTING_KEYS = ("min_tissue", "chunk_slices")   # what the relations are measured with (recorded with each chunk)
+
+
+def _parts(cfg):
+    out = (cfg.get("zrelations") or {}).get("output")
+    return [str(out)] if out else []
+
+
+def zr_path(cfg, *parts):
+    """work/zrelations[/<output>]/<parts>: zrelations' files for this config (zrelations.output)."""
+    return step_path(cfg, "zrelations", *_parts(cfg), *parts)
+
+
+def _settings(cfg):
+    s = {**DEFAULTS["zrelations"], **(cfg.get("zrelations") or {})}
+    return {k: s[k] for k in SETTING_KEYS}
 
 QUANTILES = np.arange(5.0, 95.0 + 1e-9, 2.5)   # percentiles of the tissue paired between the two slices
 COLUMNS = ["z1", "z2", "tile", "segment", "distance", "gain", "offset", "centre", "n",
@@ -188,7 +208,7 @@ def _identity(cfg, zs, near, slices, thumbs):
     z_all = set(zs) | {z2 for z in zs for _, z2 in near.get(z, [])}
     sub = slices[slices["z"].isin(z_all)]
     keys = [(int(z), t) for z, t in zip(sub["z"], sub["tile"])]
-    return {"settings": {**DEFAULTS["zrelations"], **(cfg.get("zrelations") or {})}, "distance": distance_of(cfg),
+    return {"settings": _settings(cfg), "distance": distance_of(cfg),
             "quantiles": [float(q) for q in QUANTILES], "thumbs": thumbs.identity(keys),
             "shading": shading.digest(cfg), "patchgrid": patchgrid.digest(cfg)}
 
@@ -205,7 +225,7 @@ def run(cfg, args):
     log.info("%d chunks for this task (distance %d)", len(mine), D)
     for zs in mine:
         name = chunk_name(zs)
-        out = step_dir(cfg, "zrelations", "chunks", f"chunk_{name}.csv")
+        out = zr_path(cfg, "chunks", f"chunk_{name}.csv")
         meta = out.with_suffix(".json")
         ident = _identity(cfg, zs, near, slices, thumbs)
         if out.exists() and meta.exists() and not args.overwrite and json.loads(meta.read_text()) == ident:
@@ -248,7 +268,7 @@ def merge(cfg, args):
     parts, bad = [], []
     for zs in z_chunks(slices, s["chunk_slices"]):
         name = chunk_name(zs)
-        path = step_path(cfg, "zrelations", "chunks", f"chunk_{name}.csv")
+        path = zr_path(cfg, "chunks", f"chunk_{name}.csv")
         meta = path.with_suffix(".json")
         if (not path.exists() or not meta.exists()
                 or json.loads(meta.read_text()) != _identity(cfg, zs, near, slices, thumbs)):
@@ -258,19 +278,20 @@ def merge(cfg, args):
     if bad:
         raise RuntimeError(f"{len(bad)} z-relation chunks missing or out of date (first: {bad[0]}); run 'zrelations run'")
     rel = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=COLUMNS)
-    atomic_write(step_dir(cfg, "zrelations", "relations.csv"), lambda p: rel.to_csv(p, index=False, float_format="%.8g"))
-    info = {"distance": D, "settings": {**DEFAULTS["zrelations"], **(cfg.get("zrelations") or {})},
+    atomic_write(zr_path(cfg, "relations.csv"), lambda p: rel.to_csv(p, index=False, float_format="%.8g"))
+    info = {"distance": D, "settings": _settings(cfg),
             "shading": shading.digest(cfg), "patchgrid": patchgrid.digest(cfg), "relations": int(len(rel))}
-    atomic_write(step_dir(cfg, "zrelations", "relations.json"), lambda p: Path(p).write_text(json.dumps(info, indent=1)))
-    plot(rel, qc_path(cfg, "zrelations.png"))
+    atomic_write(zr_path(cfg, "relations.json"), lambda p: Path(p).write_text(json.dumps(info, indent=1)))
+    out = (cfg.get("zrelations") or {}).get("output")
+    plot(rel, qc_path(cfg, f"zrelations_{out}.png" if out else "zrelations.png"))
     log.info("%d z-relations (distance up to %d) over %d slices", len(rel), D, rel["z1"].nunique() if len(rel) else 0)
     return 0
 
 
 def read(cfg, distance):
-    """work/zrelations/relations.csv, the relations up to ``distance``; raises when it is missing, measured
-    for a shorter distance, or warns when measured with other flat-fields or shapes than in use now."""
-    path = step_path(cfg, "zrelations", "relations.csv")
+    """work/zrelations[/<output>]/relations.csv, the relations up to ``distance``; raises when it is missing,
+    measured for a shorter distance, or warns when measured with other flat-fields or shapes than in use now."""
+    path = zr_path(cfg, "relations.csv")
     info_path = path.with_suffix(".json")
     if not path.exists() or not info_path.exists():
         raise FileNotFoundError(f"{path} not found: intensity.balance_z_distance > 0 needs the zrelations step "

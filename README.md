@@ -6,7 +6,7 @@ slice-to-slice drift, normalises intensity and writes a multi-resolution volume 
 [neuroglancer](https://github.com/google/neuroglancer). It runs as Slurm jobs on an HPC cluster.
 
 ```
-check → preview → refmask → stitch → align → shading → overlaps → patchgrid → zrelations → [patchsolve] → refstats
+check → preview → refmask → stitch → align → shading → overlaps → patchgrid → [layoutrel] → zrelations → [patchsolve] → refstats
       → intensity → render → pyramid → export → quality → summary → [precomputed] → [upload]
 ```
 
@@ -77,6 +77,7 @@ A plain-language walk through the whole pipeline, with pictures: `docs/pipeline_
 | shading | (`shading.enabled`, on by default) A flat-field per tile position and acquisition segment (the SEM's brightness fall-off across a tile), estimated from the thumbnails as in BaSiC/CIDRE (`qc/shading.png`); overlaps, intensity and render divide it out of every tile slice. |
 | overlaps | (`overlaps.enabled`, on by default) The brightness relation (gain, offset) of every overlapping tile pair, measured on the raw tiles at 32 nm in every slice by a robust fit on pixel pairs, tissue and resin alike (`qc/overlaps.png`). With `overlaps.patch_grid` > 0 also one relation per pair of tile patches (each tile cut into a grid of patches), for patchgrid. |
 | patchgrid | (`patchgrid.enabled`, on by default) Smooth brightness maps within each tile for what the flat-field leaves near tile edges and corners (after Janelia's tile intensity correction, saalfeldlab/render): a gain and offset per patch, solved from the patch relations; their within-tile shape, the median over every 20th slice, per tile position and segment (`qc/patchgrid.png`). Intensity then balances the tiles on the patch relations with the shapes applied, and render applies flat-field and shape before each tile's window. |
+| layoutrel | (`layoutrel.enabled`, off by default; in testing) At every tile layout change, an 8 x 8 gain and offset map per tile of the new layout that brings it onto the old layout's values, measured between the last slice before the change and the first after it (pixel pairs at the same place of the aligned volume, from the preview thumbnails, each slice's tiles balanced within the slice) and applied to every slice of the new layout, chained through the changes (after Janelia render's `OcellarCrossZIntensityCorrection`). Composed with the patchgrid shapes, which zrelations, intensity, refstats and render then apply; the slices' levels stay with intensity's balance and windows (`qc/layoutrel.png`). |
 | zrelations | For `intensity.balance_z_distance` > 0 (the default is 1): each tile against itself in the next slice(s), from the tissue of the preview thumbnails, flat-fielded and shape-corrected as render corrects the tile, by matching the two slices' tissue percentiles (`qc/zrelations.png`). |
 | patchsolve | (`patchsolve.enabled`, off by default; in testing) Every tile's 8 x 8 patches get their own gain and offset in every slice, solved once over the whole run (as Janelia render's intensity correction with `--zDistance`): from the patch relations within slices, each patch tied to the same place in the next slice (from the preview thumbnails, resin and tissue alike), and, at a tile layout change, to whichever tiles of the last slice before it cover the same place in the aligned volume. Replaces the per-segment patch shapes and intensity's tile balance (and zrelations), so the within-tile brightness can follow a drift and layouts no longer stand apart (`qc/patchsolve.png`). |
 | refstats | For `intensity.window: reference` (`refstats.enabled`, on by default): the reference tissue's histogram (median, 5th–95th percentiles) at every `refstats.every`-th slice, measured inside the refmask on the 8 nm tiles with every correction render applies (flat-field, patch shapes, tile balance, and decurtaining when destreak is on), before any contrast window (`qc/refstats.png`). |
@@ -273,6 +274,10 @@ A local export serves like any volume: `python3 -m pipeline.serve FOLDER` lists 
   and intensity check). Its solve keeps one dense factor per slice (35h: about 16 GB; set `slurm.patchsolve_solve`).
   With the scale continuous over the whole run, intensity's windows no longer restart at segment changes. Off,
   every output, plan digest and refstats digest is as before the step existed.
+- **layoutrel** (off by default, in testing; `dev/2026-12_layout_relation/`) needs patchgrid; it changes the shapes
+  every later step applies, so run it with its own `layoutrel.output`, `zrelations.output`, `refstats.output` and
+  `intensity.output` (zrelations and refstats must be measured on its values; their digests include it). Off, every
+  output, plan digest and refstats or zrelations digest is as before the step existed.
 - Design notes and file formats: `docs/design.md`. Tests: `python -m pytest tests`.
 
 ## Fly-through movie

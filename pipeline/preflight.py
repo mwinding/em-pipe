@@ -193,6 +193,11 @@ def combinations(cfg):
         attempt(patchsolve.check_settings, cfg)
         if not overlaps:
             E.append("patchsolve.enabled needs overlaps.enabled: true (the patch bins within slices it solves from)")
+    if g("layoutrel.enabled"):
+        from . import layoutrel
+        attempt(layoutrel.check_settings, cfg)
+        if not overlaps:
+            E.append("layoutrel.enabled needs overlaps.enabled: true (the patch bins its slices are balanced from)")
     if c.get("window") == "reference":
         attempt(intensity.reference_settings, cfg)
         for step in ("refmask", "refstats"):

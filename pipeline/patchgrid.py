@@ -341,8 +341,13 @@ def write_shapes(path, shapes, R, grid):
         R=np.float64(R), grid=np.int64(grid)))
 
 
+def _layoutrel_on(cfg):
+    return bool((cfg.get("layoutrel") or {}).get("enabled"))
+
+
 def load(cfg):
-    """({(segment, tile): (sg, sc)}, R) written by ``solve``, or ({}, None) when patchgrid is off."""
+    """({(segment, tile): (sg, sc)}, R) written by ``solve``, or ({}, None) when patchgrid is off. With
+    layoutrel.enabled every later tile layout's shapes have its layout relation composed in (``layoutrel``)."""
     if not (cfg.get("patchgrid") or {}).get("enabled"):
         return {}, None
     path = step_path(cfg, "patchgrid", "shapes.npz")
@@ -350,15 +355,24 @@ def load(cfg):
         raise FileNotFoundError(f"{path} not found: patchgrid.enabled needs the patchgrid step run first")
     with np.load(path) as z:
         shapes = {(int(s), str(t)): (g, c) for s, t, g, c in zip(z["segment"], z["tile"], z["sg"], z["sc"])}
-        return shapes, float(z["R"])
+        R = float(z["R"])
+    if _layoutrel_on(cfg):
+        from . import layoutrel
+        shapes = layoutrel.compose_shapes(cfg, shapes, R)
+    return shapes, R
 
 
 def digest(cfg):
-    """Identifies the shapes in use (for render's plan digest); None without patchgrid."""
+    """Identifies the shapes in use (for render's plan digest); None without patchgrid. With layoutrel.enabled it
+    identifies the shapes with the layout relations composed in (and is unchanged without)."""
     if not (cfg.get("patchgrid") or {}).get("enabled"):
         return None
     path = step_path(cfg, "patchgrid", "shapes.npz")
-    return _file_digest(path) if path.exists() else "missing"
+    d = _file_digest(path) if path.exists() else "missing"
+    if _layoutrel_on(cfg):
+        from . import layoutrel
+        d = hashlib.sha256(f"{d} {layoutrel.digest(cfg)}".encode()).hexdigest()
+    return d
 
 
 def check_current(cfg):
