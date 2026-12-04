@@ -111,3 +111,73 @@ before and after the boundary, greys; near: 32 slices either side):
 The predictor reproduces the far change of the slabs (within 0.2 greys, 0.9 for 12529 resin) as well as the near
 one, so its far windows can be trusted. Its far windows 150-299 slices either side give, for the final: 3279
 tissue 8.8, resin 7.6; 12529 tissue 5.7, resin 10.9 (neuropil 3.1 and 4.2; other tissue 10.1 and 8.1).
+
+## The keyframes applied: the check fails (4 Dec 2026; qc/resin_lines/keyframed_shading/check_predict_a, _b)
+
+```
+predict.py --final <final config> --keyframes W500=<check>/W500_mixed/keyframes.npz --keyframes \
+    W500_tissue=<check>/W500_tissue/keyframes.npz --keyframes W2000=<check>/W2000_mixed/keyframes.npz --classes \
+    --measured <qc>/resin_lines/steps_s3_g16 --out <qc>/keyframed_shading/check_predict_a        # 47 min
+predict.py ... --keyframes W1000=... --keyframes W1000_tissue=... --keyframes W1000_resin=... --out .../check_predict_b
+```
+
+Each keyframe set applied with the final's levels (so a change shared by a whole slice or side, which new windows
+would set again, is not a fault in itself; the pattern over the boxes is). Mixed: tissue with resin at
+shading.resin_weight, as the existing flat-field; tissue: resin weight 0; resin: tissue weight 0.
+
+- **Drift over segment 2, resin** (plain resin is uniform material, so its change is shading; boxes that are resin
+  in every version: 28 in run a, 16 in run b; median drift, greys, last 400 slices minus first 400):
+
+  | | final | W500 | W1000 | W2000 | W500 tissue | W1000 tissue | W1000 resin |
+  |---|---|---|---|---|---|---|---|
+  | edge boxes | +21.5 (+24.4 b) | -4.3 | -7.0 | -3.7 | -9.9 | -14.3 | +11.7 |
+  | inner boxes | +14.2 (+9.0 b) | +11.5 | +11.5 | +12.0 | +8.7 | +13.2 | +4.2 |
+  | spread over boxes (median abs from the median) | 4.4 (7.0 b) | 10.3 | 10.5 | 8.2 | 9.4 | 14.8 | 7.2 |
+  | correlation with the final, per box | 1 | -0.31 | -0.53 | -0.32 | -0.64 | -0.71 | 0.30 |
+
+  The resin at the field's edges brightens by 7 (a) to 15 (b) greys more than the inner resin over the segment;
+  with the keyframes from tissue it ends 16-28 greys below it: they change the edges against the centre by 23-43
+  greys where the resin shows 7-15 (two to three and a half times), and the resin's drift over the boxes spreads
+  more, not less.
+- **Drift over segment 2, tissue** (208 / 190 boxes): edge minus inner, final +20 (a) / +19 (b), with the keyframes
+  -0.5 to +0.8 (tissue only -1.8 to -0.7): the tissue estimator removes the tissue's edge-against-centre change
+  completely, although the uniform resin beside it shows only about a third (a) to four fifths (b) of it. The rest
+  is most likely the tissue itself changing over 9,250 slices (other tissue moving into the field's edges; not
+  traced), which a window estimate counts as shading. Spread over the boxes 12.9 -> 9.3-10.3 greys; neuropil 3.3 -> 2.6-3.0; other tissue 11.6 ->
+  10.0-11.2.
+- **(b) The steps at the layout changes** (median |step| over boxes, all boxes; near: 32 slices either side,
+  far: slices 48-95 and 150-299 either side):
+
+  | Boundary, range | final near / far48 / far150 | W500 | W1000 | W2000 | W1000 tissue |
+  |---|---|---|---|---|---|
+  | 3279 tissue | 9.4 / 8.1 / 8.8 | 9.4 / 9.5 / 10.1 | 9.0 / 9.0 / 9.8 | 8.3 / 8.0 / 8.5 | 9.6 / 8.7 / 9.0 |
+  | 3279 resin | 9.0 / 8.2 / 7.6 | 9.9 / 8.7 / 10.2 | 10.6 / 9.7 / 10.6 | 10.0 / 10.0 / 10.0 | 14.5 / 14.2 / 11.8 |
+  | 3279 neuropil | 3.6 / 2.8 / 3.1 | 5.3 / 7.7 / 7.6 | 5.2 / 7.0 / 7.4 | 3.3 / 5.3 / 6.7 | 6.3 / 8.8 / 8.8 |
+  | 12529 tissue | 5.8 / 5.8 / 5.7 | 9.4 / 9.8 / 8.5 | 8.8 / 9.0 / 7.6 | 8.5 / 8.4 / 7.1 | 9.2 / 9.0 / 7.8 |
+  | 12529 resin | 12.1 / 12.2 / 10.9 | 12.8 / 13.4 / 11.7 | 12.7 / 13.3 / 11.1 | 12.6 / 13.2 / 10.8 | 11.9 / 12.0 / 10.0 |
+  | 12529 neuropil | 4.0 / 4.5 / 4.2 | 7.5 / 7.6 / 8.5 | 6.5 / 6.8 / 7.5 | 6.0 / 6.5 / 6.9 | 7.1 / 7.6 / 7.9 |
+
+  Part of the larger numbers is a shift shared by a whole side (the neuropil's signed median step goes from about 0
+  to -5 to -9 greys), which new windows would set again. What no window removes, the spread of the boxes' steps
+  about their median (far48): 3279 tissue 8.1 -> 7.7-10.7, resin 6.3 -> 8.0-11.4, neuropil 2.9 -> 3.5-4.6; 12529
+  tissue 5.8 -> 4.6-5.0, resin 7.1 -> 3.5-4.5, neuropil 4.3 -> 3.2-4.3. So the keyframes do not change across the
+  layout changes the way the steps do: at 3279 the pattern of the step grows, at 12529 it shrinks by about a fifth
+  in tissue. Nowhere is the far tissue step halved. The other boundaries (mixed and tissue keyframes): the same or
+  smaller, except 15378 (neuropil far150 2.2 -> 5.0-5.7 and far48 3.5 -> 3.8-5.1, tissue far150 3.1 -> 3.8-4.5,
+  resin far150 2.6 -> 3.6 with W1000; W2000 has one keyframe in that segment and changes nothing there).
+- Seams from the in-slice relations with the final's tile levels (median / p95 |step|): 1.17 / 4.29 -> 1.29-2.49 /
+  7.6-8.1 (mixed), 3.9-4.1 / 15 (tissue only). Flicker unchanged (0.03 shared, 0.08 between tiles from the levels).
+- Resin only (W1000): the resin's own drift drops (edge +24 -> +12, spread 7.0 -> 7.2), but in tissue it gives
+  steps and drift far worse than any other (tissue drift spread 19.5, seams median 20): resin covers too little of
+  each tile for a field.
+
+**Result:** the window estimates follow a slow change, but on the tissue's terms: they remove the tissue's
+edge-against-centre drift where the uniform resin beside it shows only a third to four fifths of that drift, so
+they over-correct the resin at the field's edges (16-28 greys below the inner resin by the end of segment 2, where
+the final has it 7-15 above), and they leave the
+steps at the layout changes as large or larger (far tissue step 3279: 8.1 -> 8.0-9.7; 12529: 5.8 -> 8.4-9.8 with the
+final's levels; the box pattern alone 8.1 -> 7.7-10.7 and 5.8 -> 4.6-5.0). With em-pipe's existing estimators the
+shading cannot be told from the tissue's own slow change on windows of 500-2000 slices. Not built further: no
+whole-run keyframes, no levels, no slabs. `pipeline/kfshading.py` (the estimator, with its tests) stays in em-pipe,
+off by default and used by no other step; the code that would apply keyframes in intensity, zrelations, refstats
+and render was written and tested but not merged.
