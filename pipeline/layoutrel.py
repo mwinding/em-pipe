@@ -118,6 +118,10 @@ DEFAULTS = {
         "neighbour": 1.0,
         "lambda1": 0.01,
         "lambda2": 0.01,
+        # grid field: the line through a cell's RANSAC inliers: ols, render's (least squares of the new slice on the
+        # old) | rma, the reduced major axis. Two slices 8 nm apart differ by more than noise, which biases least
+        # squares' gain low (35h, 128 nm thumbnails: relation gains 1.2-1.7 at 3279 and 12529 where ~1 is right)
+        "line": "ols",
     },
 }
 
@@ -156,6 +160,8 @@ def check_settings(cfg):
     for key in ("pull", "margin_px"):
         if not float(s[key]) >= 0:
             raise ValueError(f"layoutrel.{key} must be 0 or more")
+    if s["line"] not in ("ols", "rma"):
+        raise ValueError(f"layoutrel.line must be ols or rma, not {s['line']!r}")
     for key in ("lambda1", "lambda2"):
         if not 0 <= float(s[key]) < 1:
             raise ValueError(f"layoutrel.{key} must be at least 0 and below 1")
@@ -541,11 +547,20 @@ def composite(field, z, shapes, R, levels, origin, scale, size):
 RANSAC = {"iterations": 1000, "epsilon": 0.1, "min_ratio": 0.1, "min_inliers": 10}   # render's filter's settings
 
 
-def ransac_line(x, y, span, rng, iterations=1000, epsilon=0.1, min_ratio=0.1, min_inliers=10):
+def _ols(x, y):
+    """(gain, offset): least squares of y on x (render's AffineModel1D fit)."""
+    g, o = np.polyfit(x, y, 1)
+    return float(g), float(o)
+
+
+def ransac_line(x, y, span, rng, iterations=1000, epsilon=0.1, min_ratio=0.1, min_inliers=10, line="ols"):
     """render's RansacRegressionReduceFilter on one cell's pixel pairs (x old, y new): lines through two random
-    pairs, the one with most pairs within epsilon x span of it, then a least-squares line (y on x) through those
-    inliers; (gain, offset, inlier mask) or None when fewer than min_inliers or min_ratio of the pairs agree.
-    (render's values are 8-bit, 0-1; span is the c-scale range taken as 0-1.)"""
+    pairs, the one with most pairs within epsilon x span of it, then (``line`` ols, render's) least squares of y on x
+    through those inliers, refitted as mpicbg's filter drops pairs beyond 3 x the median error; or (``line`` rma) the
+    robust reduced major axis through every pair not far off RANSAC's line. (gain, offset, inlier mask) or None when
+    fewer than min_inliers or min_ratio of the pairs agree. (render's values are 8-bit, 0-1; span is the c-scale
+    range taken as 0-1.) Least squares of y on x is biased low when x has differences of its own: between two
+    different slices the pixels differ by more than noise (the tissue moved on by 8 nm)."""
     n = len(x)
     if n < max(2, min_inliers):
         return None
@@ -568,19 +583,33 @@ def ransac_line(x, y, span, rng, iterations=1000, epsilon=0.1, min_ratio=0.1, mi
     inl = np.abs(y - (a[best] * x + b[best])) <= tol
     if inl.sum() < min_inliers or inl.mean() < min_ratio:
         return None
+    if line == "rma":
+        # RANSAC's band (0.1 of the range) cuts into the spread of pairs that differ on both sides, which would bias
+        # any line through it; so only what lies far off RANSAC's line (beyond 3 robust sigmas of all residuals) is
+        # dropped, then em-pipe's robust reduced major axis (overlaps.fit_relation, 3 robust sigmas)
+        from . import overlaps
+        r = y - (a[best] * x + b[best])
+        keep = np.abs(r - np.median(r)) <= 3.0 * max(float(robust_sd(r)), 1e-6)
+        rel = overlaps.fit_relation(y[keep], x[keep], 3.0, min_pixels=max(2, min_inliers))
+        if rel is None:
+            return None
+        gain, offset = rel[0], rel[1]
+        r2 = y - (gain * x + offset)
+        inl = keep & (np.abs(r2 - np.median(r2[keep])) <= 3.0 * max(float(robust_sd(r2[keep])), 1e-6))
+        return float(gain), float(offset), inl
     # then as mpicbg's filter (maxTrust 3): refit and drop pairs further than 3 x the median error, until none goes
     for _ in range(20):
-        gain, offset = np.polyfit(x[inl], y[inl], 1)
+        gain, offset = _ols(x[inl], y[inl])
         err = np.abs(y - (gain * x + offset))
         keep = inl & (err <= 3.0 * np.median(err[inl]))
         if keep.sum() == inl.sum() or keep.sum() < min_inliers:
             break
         inl = keep
-    gain, offset = np.polyfit(x[inl], y[inl], 1)
+    gain, offset = _ols(x[inl], y[inl])
     return float(gain), float(offset), inl
 
 
-def field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, margin, min_pairs):
+def field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, margin, min_pairs, line="ols"):
     """The two slices as one image each on their bounds' intersection, cut into FIELD_CELLS x FIELD_CELLS cells, a
     line per cell as render's filter fits it (``ransac_line``): (cells DataFrame: cell, gain, offset (c2 ~ gain c1 +
     offset), centre (the inliers' median c1), lo, hi (their lowest and highest c1: render's two matches), n
@@ -615,7 +644,7 @@ def field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, margin, min_pairs)
         if sel.sum() < min_pairs:
             continue
         x, y = v1[sel], v2[sel]
-        got = ransac_line(x, y, scale01[1] - scale01[0], rng, **RANSAC)
+        got = ransac_line(x, y, scale01[1] - scale01[0], rng, line=line, **RANSAC)
         if got is None:
             continue
         gain, offset, inl = got
@@ -713,7 +742,7 @@ def relate_field(cfg, field, z1, z2, seg2, used, base_shapes, R, in_slice):
     lv1 = inslice_levels(in_slice.get(z1), used, R, cfg)
     lv2 = inslice_levels(in_slice.get(z2), base_shapes, R, cfg)
     cells, box, scale01 = field_bins(field, z1, z2, used, base_shapes, R, lv1, lv2, float(s["margin_px"]),
-                                     int(s["min_pairs"]))
+                                     int(s["min_pairs"]), str(s["line"]))
     if cells is None or cells.empty:
         return None
     s0, s1 = scale01

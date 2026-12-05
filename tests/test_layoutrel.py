@@ -436,6 +436,22 @@ def test_solve_field_gives_the_relation_of_q_to_p():
     assert np.corrcoef(want, C)[0, 1] > 0.98 and 0.5 < np.polyfit(want, C, 1)[0] <= 1.02
 
 
+def test_ransac_line_ols_is_biased_where_both_slices_differ_and_rma_is_not():
+    """Two slices of the same texture with differences of their own on both sides (as two slices 8 nm apart): the
+    least-squares line (render's) comes out with a gain below the true one, the reduced major axis does not; both
+    find the line through a minority of outliers."""
+    rng = np.random.default_rng(3)
+    t = rng.normal(0, 1000, 20000)
+    x = R0 + t + rng.normal(0, 600, t.size)
+    y = R0 + 1.02 * t + 300 + rng.normal(0, 600, t.size)
+    y[:2000] += 5000                                            # a tenth far off the line
+    g_ols, _, inl = layoutrel.ransac_line(x, y, 8000.0, np.random.default_rng(0))
+    g_rma, o_rma, _ = layoutrel.ransac_line(x, y, 8000.0, np.random.default_rng(0), line="rma")
+    assert inl[:2000].mean() < 0.05 and inl[2000:].mean() > 0.5     # within 0.1 of the range: most of the rest
+    assert g_ols < 0.85 and abs(g_rma - 1.02) < 0.04
+    assert abs(g_rma * R0 + o_rma - (R0 + 300)) < 60
+
+
 def test_field_on_tile_samples_the_field_at_the_tile_patch_centres():
     n = layoutrel.FIELD_CELLS
     C = np.arange(n * n, dtype=float)
@@ -482,6 +498,13 @@ def test_field_grid_takes_out_the_steps_and_keeps_the_seams(run, tmp_path):
     assert rec["mismatch_robust_sd_raw"]["after"] < 0.5 * rec["mismatch_robust_sd_raw"]["before"]
     with np.load(out / "work" / "layoutrel" / "field" / "fields.npz") as f:
         assert list(f["change"]) == [N, 2 * N] and f["G"].shape == (2, 8, 8)
+    # the reduced major axis through the RANSAC cells instead of least squares: the same, end to end
+    rcfg = config(tmp_path, out, "rma.yaml", enabled=True, output="rma", grid="field", line="rma")
+    assert layoutrel.main(["--config", str(rcfg)]) == 0
+    e_rma = corrected(rcfg)
+    for zc in (N, 2 * N):
+        assert step(e_rma, zc, 4, 3) < 0.35 * step(e_off, zc, 4, 3)
+    assert seams(rcfg)[1] < 0.8 * s_tile[1]
 
 
 def test_zrelations_output_keeps_its_own_files_and_the_old_identity(tmp_path):

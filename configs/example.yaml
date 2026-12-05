@@ -260,6 +260,8 @@ layoutrel:                   # an 8 x 8 map per tile of each later tile layout, 
   neighbour: 1.0             # field: neighbouring cells tied, relative to a cell pair (render: as strong)
   lambda1: 0.01              # field: each cell's map pulled towards a translation (render's)
   lambda2: 0.01              # field: and towards no change (render's)
+  line: ols                  # field: the line through a cell's RANSAC inliers: ols (render's least squares) | rma
+                             # (reduced major axis: unbiased where both slices' pixels differ by more than noise)
 
 kfshading:                   # flat-field and within-tile shapes at keyframes along z, interpolated (in testing)
   enabled: false             # true: replaces the per-segment flat-field and shapes in intensity, zrelations,
