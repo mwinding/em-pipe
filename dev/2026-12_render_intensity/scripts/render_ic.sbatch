@@ -53,14 +53,27 @@ free_port() {   # a port nothing on this node listens on
 MPORT=$(free_port)
 JPORT=$(free_port)
 [ "$MPORT" != "$JPORT" ] || JPORT=$(free_port)
-printf 'servers=localhost\nport=%s\n' "$MPORT" > "$RUN/render-db.properties"
+# render-ws's MongoDB address (render-ws DbConfig: servers=host[:port],...)
+printf 'servers=127.0.0.1:%s\n' "$MPORT" > "$RUN/render-db.properties"
+
+# The image unpacked once on the node (without squashfuse every exec of the SIF would unpack it again), removed at the
+# end of the job.
+SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/render-ws-sandbox.XXXXXX")
+cleanup() {
+    kill ${JPID:-} ${MPID:-} 2>/dev/null || true
+    wait 2>/dev/null || true
+    chmod -R u+w "$SANDBOX" 2>/dev/null || true
+    rm -rf "$SANDBOX"
+}
+trap cleanup EXIT
+apptainer build --force --sandbox "$SANDBOX" "$SIF"
 
 DEPLOY=/var/www/render/deploy
 APP=(apptainer exec --cleanenv
      --bind "$RDIR" --bind "$EXPORT" --bind "$RUN/tmp:/tmp"
      --bind "$RUN/jetty_logs:$DEPLOY/jetty_base/logs" --bind "$RUN/jetty_work:$DEPLOY/jetty_base/work"
      --bind "$RUN/render-db.properties:$DEPLOY/jetty_base/resources/render-db.properties"
-     "$SIF")
+     "$SANDBOX")
 JAVA_BIN=$("${APP[@]}" bash -c "ls -d $DEPLOY/*jdk*/bin/java")
 JETTY_START=$("${APP[@]}" bash -c "ls $DEPLOY/jetty-home-*/start.jar")
 
@@ -70,15 +83,14 @@ MPID=$!
 "${APP[@]}" bash -c "cd $DEPLOY/jetty_base && exec $JAVA_BIN -Xms8g -Xmx8g -server -Djava.awt.headless=true \
     -Djava.io.tmpdir=/tmp -jar $JETTY_START jetty.http.host=127.0.0.1 jetty.http.port=$JPORT" > "$RUN/jetty.log" 2>&1 &
 JPID=$!
-trap 'kill $JPID $MPID 2>/dev/null || true; wait 2>/dev/null || true' EXIT
 
 BASE="http://127.0.0.1:$JPORT/render-ws/v1"
 for i in $(seq 1 300); do
-    curl -sf -o /dev/null "$BASE/owners" && break
+    curl -sf --max-time 20 -o /dev/null "$BASE/owners" && break
     kill -0 $JPID 2>/dev/null || { echo "render-ws stopped; see $RUN/jetty.log" >&2; exit 1; }
     sleep 1
 done
-curl -sf -o /dev/null "$BASE/owners" || { echo "render-ws did not answer within 300 s" >&2; exit 1; }
+curl -sf --max-time 20 -o /dev/null "$BASE/owners" || { echo "render-ws did not answer" >&2; exit 1; }
 echo "render-ws at $BASE (MongoDB port $MPORT), server state in $RUN"
 
 client() {   # client() CLASS ARGS...: one of render's clients, in the image's JDK
