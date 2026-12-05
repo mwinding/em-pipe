@@ -226,3 +226,78 @@ What would make it work without these is not render's method as written. Possibl
 whole field: render's cells lie on the intersection of the two layers' bounds, i.e. the field, which fits a later
 layout of one tile. Applied to every new tile at its own place, it would be one map for the layer, the same on both
 sides of a seam. That is a change to the design, not tried.
+
+## v2: render's grid over the field (5 Dec 2026; `layoutrel.grid: field`)
+
+Built at the user's request (`pipeline/layoutrel.py`, `grid: field`; tests in `tests/test_layoutrel.py`):
+- **As render does it:**
+  - The 8 x 8 cells lie on the intersection of the two slices' bounds, clipped by 200 px at the left and top.
+  - Each slice is one image on that box: its thumbnails, every place taken from the tile whose edges are farthest.
+  - Per cell, a RANSAC line as render's filter fits it: 1000 tries, inliers within 0.1 of the range, at least 10
+    and 10 %, refitted dropping pairs beyond 3 x the median error, then least squares through the inliers. It is
+    reduced to two matches at the inliers' lowest and highest value.
+  - Both slices' maps are free and solved together. Neighbours are tied by two matches at 0 and 1 as strongly as a
+    cell pair, and each map is pulled 1 % towards a translation and 1 % towards no change.
+  - The relation is q followed by the inverse of p, and every new tile takes its part of that one map.
+- **Kept from v1, because they are still needed:**
+  - The thumbnails, at 128 nm. render matched at 0.1 of full resolution.
+  - Each slice's tiles balanced within the slice, as render's stack was corrected layer by layer.
+  - Chaining through the corrected earlier slice.
+  - Composing into patchgrid's shape at mean 1 / 0 per tile: the slice's level is left to the neuropil standard,
+    the tiles' to the balance.
+  - render's 0-1 (8-bit) range is taken as the old image's p0.5-p99.5.
+- **Unchanged while off:** the render plan digests of the six final volumes (35h, 37i, A1001; plain and CLAHE) are
+  unchanged, and all their refstats are current (`digest_check.py`).
+
+Run as v1, own outputs (work/layoutrel/v2/, work/zrelations|refstats|intensity/layoutrel_v2/); prediction
+qc/resin_lines/layout_relation/predict_v2/, seams qc/.../seam_bins_v2.csv.
+
+Median |step| over 64 nm boxes, greys, near / far48 / far150, final -> v1 -> v2:
+
+| Boundary | Tissue | Resin |
+|---|---|---|
+| 828 | 3.7/3.7/3.8 -> 1.0/1.3/2.2 -> 2.0/2.1/2.7 | 2.7/2.8/3.7 -> 0.8/1.0/1.4 -> 2.8/2.8/3.5 |
+| 3279 | 9.4/8.1/8.8 -> 3.9/3.5/4.6 -> 4.3/3.8/4.6 | 9.0/8.2/7.6 -> 8.6/7.3/4.4 -> 3.9/4.7/4.1 |
+| 12529 | 5.8/5.8/5.7 -> 1.9/2.1/2.7 -> 4.6/4.8/4.9 | 12.1/12.2/10.9 -> 3.8/3.9/2.5 -> 9.3/9.2/10.3 |
+| 13771 | 1.4/2.0/2.6 -> 1.4/2.0/2.6 -> 1.8/2.4/3.2 | 0.9/1.0/1.3 -> 3.0/3.5/4.1 -> 6.5/6.7/8.8 |
+| 15378 | 2.3/2.7/3.1 -> 1.4/2.0/2.8 -> 2.2/2.9/2.8 | 3.2/3.4/2.6 -> 1.7/1.9/2.2 -> 1.2/1.3/1.1 |
+| 15057 (restart) | 1.2/1.5/3.0 -> 1.2/1.5/2.3 -> 1.3/2.0/3.3 | 2.6/0.8/1.7 -> 3.1/1.2/1.2 -> 2.5/0.8/2.8 |
+| 17670 (restart) | 0.9 -> 0.7 -> 1.9 | 4.7 -> 4.7 -> 5.0 |
+
+- Shared resin step (signed median, near): 3279 +4.2 -> +8.6 -> -0.5; 13771 +0.6 -> -3.0 -> -6.5.
+- Seams per patch bin (median / p95): segment 1 0.97/3.54 -> 0.76/3.23 -> 0.93/3.54; 2 1.71/5.42 -> 3.64/9.36 ->
+  2.44/8.78; 3 1.09/4.60 -> 1.91/6.67 -> 3.30/13.39; 4 1.05/5.11 -> 1.26/5.19 -> 2.37/10.48; 5 0.82/6.50 ->
+  0.74/4.83 -> 1.24/8.29.
+- Flicker (shared by the slice / per box): 12529 tissue 0.018/0.143 -> 0.047/0.219 -> 0.078/0.320; 13771 tissue
+  0.029/0.172 -> 0.036/0.204 -> 0.244/0.551; from the levels over the run 0.033/0.082 -> 0.044/0.101 -> 0.074/0.154.
+- Neuropil standard: median grey 149.0-151.2 -> 148.8-151.4 -> 148.6-151.4, width 128.4-131.7 -> 128.3-132.0 ->
+  128.0-132.1. In band: 100 / 99.6 % in all three. Steps across segment changes at most 1.5 grey and 0.9 width in v2.
+  Clipped at most 2.0 -> 2.2 -> 2.8 %.
+- The joint balance's mismatch at the in-slice relations (robust SD, raw, per block), final -> v2: segment 2 37-43 ->
+  68-76, 3 29.5 -> 87.7, 4 28-29 -> 65-68, 5 22 -> 37; along z, segments 3-5 about 5 -> 19-21.
+
+**Result: v2 fails, so no slabs.** The far tissue step halves at 3279 (8.1 -> 3.8) but not at 12529 (5.8 -> 4.8).
+The seams get worse in segments 2-5, and the flicker gets worse around 12529 and after it. The 13771 resin step
+grows; the shared resin step at 3279 is gone.
+
+Why, most likely: the cells' least-squares lines (render's) came out with gains of 1.2-1.7 at 3279 and 12529, where
+about 1 is right (relations.json, `field_gain`).
+- Least squares of the new slice on the old is pulled low wherever the old slice's pixels differ by more than noise.
+  Two slices 8 nm apart do at 128 nm: the tissue moves on.
+- render's matcher was made for overlaps within one layer, where both sides show the same tissue.
+- So the field maps carry strong contrast patterns (±15-25 % across the field), which the scaling per tile cannot
+  take out.
+- These patterns compound through the chain, which is why segments 3-5 suffer most.
+
+## v2b: the same with a robust reduced major axis (`layoutrel.line: rma`; run, not predicted)
+
+The line through each cell's RANSAC pairs as em-pipe's robust reduced major axis (`overlaps.fit_relation` on the pairs
+not far off RANSAC's line): symmetric in the two slices, so not pulled low. This is an em-pipe design, not render's,
+and was run (work/layoutrel/v2b/, work/*/layoutrel_v2b/) before it was stopped to put the choice to the user; it has
+not been predicted. What its run shows so far (not a check):
+- Relation gains about 1 again.
+- The balance's in-slice mismatch, final -> v2b: segment 2 37-43 -> 57-65, 3 29.5 -> 36, 4 28-29 -> 32-34, 5 22 -> 24.
+- Along z about 5, as the final.
+- The neuropil standard as the final's.
+
+`line` is ols (render's) unless a config sets it.
