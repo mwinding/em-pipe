@@ -396,10 +396,9 @@ def main(argv=None):
         ra40, rb40 = R.smooth(s40)
         ta5, tb5 = T.smooth(s5)
         ta40, tb40 = T.smooth(s40)
-        gain = (T.gain(s5) - 1) * 100
-        rgain = (R.gain(s5) - 1) * 100
+        gain = (T.gain(s5) - 1) * 100      # tissue only: in plain resin var(final) is mostly rounding noise
         vals = {"res_final": (ra5, cr), "res_patch": (rb5, cr), "res_diff": (rb5 - ra5, cr),
-                "tis_diff": (tb5 - ta5, ct), "tis_gain": (gain, ct), "res_gain": (rgain, cr),
+                "tis_diff": (tb5 - ta5, ct), "tis_gain": (gain, ct),
                 "res_final_band": (ra5 - ra40, cr), "res_patch_band": (rb5 - rb40, cr),
                 "res_diff_band": ((rb5 - ra5) - (rb40 - ra40), cr), "tis_diff_band": ((tb5 - ta5) - (tb40 - ta40), ct)}
         row = {"plane": pp, "z": float(zc_all[pp]), "plan_z": zz, "zone": zones[pp], "tiles": len(shapes),
@@ -451,11 +450,17 @@ def main(argv=None):
         if not sel.any():
             continue
         r = {"zone": zn, "planes": int(sel.sum())}
-        for name in ["res_final", "res_patch", "res_diff", "tis_diff", "tis_gain", "res_gain", "res_final_band",
+        for name in ["res_final", "res_patch", "res_diff", "tis_diff", "tis_gain", "res_final_band",
                      "res_patch_band", "res_diff_band", "tis_diff_band"]:
             v = df.loc[sel, f"{name}_spread"].dropna()
             r[f"{name}_spread_median"] = float(v.median()) if len(v) else np.nan
             r[f"{name}_spread_p95"] = float(v.quantile(0.95)) if len(v) else np.nan
+        for suffix in ("", "_band"):        # the same plane: is the patch volume's resin more uneven than the final's?
+            dd = (df.loc[sel, f"res_patch{suffix}_spread"] - df.loc[sel, f"res_final{suffix}_spread"]).dropna()
+            r[f"res{suffix}_patch_minus_final_spread_median"] = float(dd.median()) if len(dd) else np.nan
+            r[f"res{suffix}_patch_minus_final_spread_p95"] = float(dd.quantile(0.95)) if len(dd) else np.nan
+            r[f"res{suffix}_patch_more_uneven_share"] = float((dd > 0).mean()) if len(dd) else np.nan
+        sds = {}
         for name, bd in bands.items():
             x = bd[sel]
             n_ok = np.isfinite(x).sum(axis=0)
@@ -464,10 +469,16 @@ def main(argv=None):
             sd = np.where(n_ok >= min(10, max(3, sel.sum() // 2)), sd, np.nan)
             if zn == "away":
                 band_sd[name] = sd
+            sds[name] = sd
             v = sd[np.isfinite(sd)]
             r[f"{name}_zband_sd_median"] = float(np.median(v)) if v.size else np.nan
             r[f"{name}_zband_sd_p95"] = float(np.percentile(v, 95)) if v.size else np.nan
             r[f"{name}_zband_places"] = int(v.size)
+        dd = (sds["res_patch"] - sds["res_final"]).ravel()       # the same places
+        dd = dd[np.isfinite(dd)]
+        r["res_zband_patch_minus_final_sd_median"] = float(np.median(dd)) if dd.size else np.nan
+        r["res_zband_patch_minus_final_sd_p95"] = float(np.percentile(dd, 95)) if dd.size else np.nan
+        r["res_zband_patch_more_uneven_share"] = float((dd > 0).mean()) if dd.size else np.nan
         zrows.append(r)
     zdf = pd.DataFrame(zrows)
     zdf.to_csv(out / "zones.csv", index=False)
@@ -539,7 +550,7 @@ def main(argv=None):
     vmax1 = np.nanpercentile(np.r_[band_sd["res_final"].ravel(), band_sd["res_patch"].ravel()], 99)
     for j, (n, title, unit) in enumerate(names):
         mean_abs = ratio(acc[n][0], acc[n][1], 0.5)
-        mean_abs[acc[n][1] < 20] = np.nan
+        mean_abs[acc[n][1] < min(20, max(1, (zones == "away").sum() // 2))] = np.nan
         for i, (img, what, vm) in enumerate(((mean_abs, "mean |within-slice deviation|", vmax0),
                                              (band_sd[n], f"SD of z band (<{args.z_sigma:g} slices)", vmax1))):
             if n.startswith("tis") or n == "res_diff":
@@ -553,7 +564,7 @@ def main(argv=None):
                 for l0, l1 in lines:
                     ax[i, j].plot([l0[1] / g, l1[1] / g], [l0[0] / g, l1[0] / g], color="c", lw=0.4, alpha=0.6)
                 pc = np.vstack([poly, poly[:1]]) / g
-                ax[i, j].plot(pc[:, 1], pc[:, 0], color="w", lw=1)
+                ax[i, j].plot(pc[:, 1], pc[:, 0], color="0.35", lw=1)
             ax[i, j].set_xlim(-0.5, gw - 0.5)
             ax[i, j].set_ylim(gh - 0.5, -0.5)
             ax[i, j].set_title(f"{title}: {what} ({unit})", fontsize=10)
@@ -561,7 +572,7 @@ def main(argv=None):
             ax[i, j].set_yticks([])
             fig.colorbar(im, ax=ax[i, j], fraction=0.04)
     fig.suptitle(f"Where the unevenness is: away from layout changes (> {args.near:g} slices), "
-                 f"{args.sigma_um:g} um smoothing; tile footprints (white) and 8 x 8 patch grids (cyan) of z {zz_mid}")
+                 f"{args.sigma_um:g} um smoothing; tile footprints (grey) and 8 x 8 patch grids (cyan) of z {zz_mid}")
     fig.tight_layout()
     fig.savefig(out / "maps.png", dpi=80)
     plt.close(fig)
