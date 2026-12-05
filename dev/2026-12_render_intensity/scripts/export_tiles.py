@@ -17,8 +17,10 @@ mpicbg.trakem2.transform.AffineModel2D: em-pipe's transform tile px -> aligned p
 stitch, whole-px shifts as render rounds them). OUT/export.json: the window, the counts and the settings it was made
 with; OUT/tiles/clip_<task>.csv: per tile the share of pixels at 0 and at 255.
 
-  python export_tiles.py --config C --out DIR [--window LO HI] [--url-root PATH]
+  python export_tiles.py --config C --out DIR [--window LO HI] [--url-root PATH] [--z Z0 Z1]
   (array: every task writes its share of the tiles; task 0 also writes tilespecs.json and export.json)
+
+--z: only the selected slices Z0-Z1 (e.g. a few slices to try render's job on); the window is still the slab's.
 
 --url-root: the folder the render job sees DIR as (default DIR itself), for the imageUrl of every tile.
 """
@@ -144,6 +146,7 @@ def main(argv=None):
     p.add_argument("--out", required=True, help="export folder (tiles/, tilespecs.json, export.json)")
     p.add_argument("--window", nargs=2, type=float, metavar=("LO", "HI"), help="raw window for the 8-bit map")
     p.add_argument("--url-root", help="the export folder as the render job sees it (default: --out)")
+    p.add_argument("--z", nargs=2, type=int, metavar=("Z0", "Z1"), help="only these selected slices (inclusive)")
     args = p.parse_args(argv)
     cfg = setup(args, deep_merge(render.DEFAULTS, shading.DEFAULTS))
     task, ntasks = task_info(args)
@@ -155,6 +158,8 @@ def main(argv=None):
     else:
         stats = pd.read_csv(step_path(cfg, "preview", "stats.csv"), dtype={"tile": str})
         lo, hi = window_from_stats(stats, plan)
+    if args.z:
+        plan = plan[plan["z"].between(*args.z)].reset_index(drop=True)
     root = Path(args.url_root or out.resolve())
     if task == 0:
         specs = [tile_spec(r, f"file:{root / 'tiles' / tile_name(r['z'], r['tile'])}") for r in plan.to_dict("records")]
