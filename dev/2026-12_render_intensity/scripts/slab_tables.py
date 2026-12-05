@@ -18,7 +18,8 @@ zflicker runs' summaries; seams and neuropil from the per-slab runs.
                         --out FILE.md
 
 zflicker series are '<volume> resin' and '<volume> tissue'; --seams / --neuropil: a slab's output folder from
-slab_seams.py / neuropil_split.py (its final columns are taken from the first one given).
+slab_seams.py / neuropil_split.py (its final columns are taken from the first one given; for --neuropil, NAME is the
+--second NAME the run was made with, which names its columns).
 """
 import argparse
 import json
@@ -181,15 +182,15 @@ def main(argv=None):
         base = runs[0][1]
         for _, r in base[base["kind"] == "boundary"].iterrows():
             vals = [f"{r['final_median_abs']:.1f} ({r['final_median']:+.1f})"]
-            for n, df in runs:
+            for n, df in runs:   # neuropil_split.py names the second volume's columns by its --second NAME
                 q = df[(df["kind"] == "boundary") & (df["class"] == r["class"])].iloc[0]
-                vals.append(f"{q['slab_median_abs']:.1f} ({q['slab_median']:+.1f})")
+                vals.append(f"{q[f'{n}_median_abs']:.1f} ({q[f'{n}_median']:+.1f})")
             lines.append(f"- {r['class']}: " + " -> ".join(vals))
         for _, r in base[base["kind"] != "boundary"].iterrows():
             vals = [f"{r['final_median_abs']:.1f}"]
             for n, df in runs:
                 q = df[(df["kind"] == r["kind"]) & (df["class"] == r["class"])].iloc[0]
-                vals.append(f"{q['slab_median_abs']:.1f}")
+                vals.append(f"{q[f'{n}_median_abs']:.1f}")
             lines.append(f"- {r['kind']} {r['class']}: " + " -> ".join(vals))
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
