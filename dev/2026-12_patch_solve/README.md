@@ -15,6 +15,7 @@ intensity correction does with `--zDistance` (written from its description; no c
 | `scripts/tie_gains.py` | the gain the ties along z carry from slice to slice, by the bins' share of tissue, summed along each segment (found the bias of the first, interpolated pairing) |
 | `scripts/slab_seams.py` | tile-seam steps in a rendered test slab against the final, read from both stored volumes at 32 nm on the same pixels (the seams placed by `tools/seam_steps.py`'s ownership render), and the tile corners for views |
 | `scripts/slab_profiles.py` | step or ramp: per box, the change across a boundary near it (32 slices either side) and far from it (48-95 slices), and the median profile, in a slab and the final (from `tools/zflicker.py` on both) |
+| `scripts/smears.py` | slow brightness and contrast unevenness of a patch-solve volume against the final away from tile overlaps, in resin and tissue: within-slice spread (5 um, and the 5-40 um band), the band along z at fixed places, the local gain of one volume against the other, maps, distance from the field's edge, autocorrelation, and x-z / y-z / x-y views of the difference |
 
 ## Design
 
@@ -249,6 +250,40 @@ tools/ortho_views.py <spec with "z_offset": z0 for the slab> <slabs>/views_z<b>_
   slice after 3279, stretched, the resin shows broad soft brightness differences of a few greys across the field.
 - **Links:** qc/resin_lines/patch_solve/view_slab_z<b>.txt (`tools/view_link.py --offset`: the slab placed at its
   slices; layers final, the slab, and both with resin 190-250, opening at the boundary).
+
+## Smears in the half volume (5 Dec 2026; qc/resin_lines/patch_solve/half/smears/)
+
+The half volume (z 3151-12656, variant v4) against the final, at 128 nm (594 planes; the final interpolated along z
+to the half volume's planes), resin taken 2 um clear of tissue and of the tile overlaps:
+
+```
+smears.py --config <final config> --final <final> --patch <half volume> --patch-z0 3151 --boundary 3279 \
+    --boundary 12529 --xy-z 3400,3579,7904,12429 --out <qc>/resin_lines/patch_solve/half/smears
+smears.py ... --z-sigma 600 --near 600 --xz-y "" --yz-x "" --xy-z "" --out <qc>/.../smears/zsigma600
+```
+
+Away from the layout changes (more than 300 slices; 540 planes), final / patch solve (median plane, p95 plane):
+
+| Measure | Final | Patch solve |
+|---|---|---|
+| resin, within-slice p5-p95 smoothed 5 um | 27.8 / 36.4 | 28.6 / 38.1 (higher in 65 % of planes) |
+| resin, the same in the 5-40 um band | 16.0 / 21.4 | 16.4 / 21.9 (higher in 69 %) |
+| resin, SD along z at fixed places, minus a Gaussian of 150 slices (keeps changes shorter than about 800 slices; median / p95 place) | 0.35 / 0.73 | 0.46 / 0.71 (higher at 74 %) |
+| resin, the same minus a Gaussian of 600 slices (shorter than about 3200 slices) | 0.53 / 0.94 | 0.80 / 1.34 (higher at 80 %) |
+| resin within 10 um of the field's edge, mean abs deviation | 8.9 | 9.7 |
+
+- The difference (patch solve - final), within-slice p5-p95 at 5 um: resin 3.7 (p95 6.9), tissue 5.6 (9.8); 5-40 um
+  band 1.7 (3.0) and 2.9 (4.3). Local gain of the patch solve against the final in tissue (5 um windows): p5-p95 6.4 %
+  (p95 plane 14.8 %), 10-19 % over z ~5300-7900 and ~10800-12500; tile by tile in the maps (which volume carries it
+  is not known yet).
+- What the difference looks like: smooth, tile-scale areas of 3-8 greys, 15-50 um wide, strongest along the tile
+  seams (a ramp over one to three patches on one side of a seam) and at the field's edges, and changing along z in
+  bands of about 500-1500 slices, independently per tile. They do not follow the 8 x 8 patch grid (resin
+  autocorrelation half width 17 um against a patch spacing of 12.8-13.9 um, no negative lobe).
+- Near z 3279 (to 300 slices after it) the patch solve is the more even: 5-40 um band 15.3 against 15.9 (lower in 26
+  of 27 planes), along z 1.37 against 1.50. The darker resin after 3279 seen in the earlier views is in the
+  difference: about 2-3 greys over the whole slice from 3279 to ~6000 (5-6 at ~5700-5900, tissue 1-4), and 4-7 greys
+  more over one tile and the four-tile corner at 3579 (views/xy_z3579.png).
 
 ## Unchanged while off (1 Dec 2026)
 
