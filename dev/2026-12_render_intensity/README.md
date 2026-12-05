@@ -110,7 +110,7 @@ scale: each job took a whole large-memory node for 7-8 hours.
 |---|---|---|---|---|
 | 4-slice trial (65834633) | 6 min | 20 | 38 % | 500 GB / 449 GB |
 | z 3279 (65834831) | 7 h 15 min | 70 | 40 % (203 CPU-hours) | 1.9 TB / 1.69 TB |
-| z 12529 (65834832) | (running) | 70 | | 1.9 TB / |
+| z 12529 (65834832) | 8 h 30 min | 70 | 37 % (222 CPU-hours) | 1.9 TB / 1.69 TB |
 
 - **CPUs.** 16 were asked for; Slurm gave 70 because the partition allows at most 28 GB per CPU (1.9 TB / 28 GB).
   render used 8 matching threads (`--threadsWorker 8`) plus the JVM's own threads, about 28 cores on average.
@@ -121,10 +121,12 @@ scale: each job took a whole large-memory node for 7-8 hours.
   segment 2, about 175 GB. With 8 pairs at a time that is up to 1.4 TB, plus what the garbage collector has not yet
   freed. The memory scales with the square of `--crossLayerRenderScale`: 0.05 would need a quarter (not tried; a
   change from render's defaults).
-- **Time.** Matching took all of it (7.2 of 7.25 h at z 3279; the solve itself 40 s): 11,217 tile pairs, median 3.3 s
-  per pair, but 78 s at the 90th percentile and up to 217 s for the pairs of a tile with itself in the next slice.
-  With 8 pairs at a time those took 80-200 s each, against 51-58 s with 2 at a time in the trial: the work is
-  bound by allocating and clearing the arrays (memory bandwidth), not by computing (not verified by profiling).
+- **Time.** Matching took almost all of it; render's iterative solve took 40 s (z 3279) and 24 s (z 12529). z 3279:
+  11,217 tile pairs, median 3.3 s per pair, 78 s at the 90th percentile, up to 217 s; z 12529 (all 2 x 2 tiles):
+  4,850 pairs, median 10.7 s, 204 s at the 90th percentile, up to 506 s. The long ones are the pairs of a tile with
+  itself in the next slice. With 8 pairs at a time a 2 x 2 tile's took 80-500 s, against 51-58 s with 2 at a time in
+  the trial: the work seems bound by allocating and clearing the arrays (memory bandwidth), not by computing (not
+  verified by profiling).
 
 **How render's own tools split the work.** `DistributedIntensityCorrectionSolver` cuts the stack into blocks
 (`--blockSizeZ`, and `--blockSizeX/Y`); with more than one block in z each block is grown to twice its size about its
@@ -141,10 +143,11 @@ in memory). On a Slurm cluster that means a Spark cluster started inside a multi
 
 **A full 35h run that way (rough, not verified).** Blocking does not lower the memory per worker thread: a block
 still matches whole tile pairs, so each matching thread needs about 75-175 GB at the default scale, and the CPUs
-Slurm allocates follow the memory (28 GB per CPU). From the z 3279 slab, about 7 node-hours of a 1.9 TB node per
-256 slices with 8 threads. 35h has 17,689 slices (3,279 of 3 x 3 tiles, 14,410 of 2 x 2), so about 480 node-hours
-of such nodes for one pass over every slice, and about twice that with render's overlapping z blocks, i.e. about
-1,000 node-hours (about 70,000 allocated CPU-hours at 70 CPUs per node): for example 40 such nodes for about a day.
+Slurm allocates follow the memory (28 GB per CPU). From the two slabs, a 1.9 TB node with 8 matching threads
+takes about 8.5 h per 256 slices of 2 x 2 tiles (z 12529) and about 6 h per 256 slices of 3 x 3 tiles (from z 3279,
+half of each). 35h has 17,689 slices (3,279 of 3 x 3 tiles, 14,410 of 2 x 2): about 560 node-hours for one pass
+over every slice, and about twice that with render's overlapping z blocks, i.e. about 1,100 node-hours (about
+80,000 allocated CPU-hours at 70 CPUs per node): for example 45 such nodes for about a day.
 With `--crossLayerRenderScale 0.05` (a change from render's defaults) the matcher's memory and, if it is bound by
 memory traffic as above, its time would fall roughly fourfold (not tried).
 
