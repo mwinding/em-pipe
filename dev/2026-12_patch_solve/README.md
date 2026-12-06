@@ -328,7 +328,7 @@ blocks: the median over the 16 planes of one task (256 slices) per seam:
   far smaller than the smears' within-slice spread of the local gain (6.4 %, 10-19 % in those zones), so most of the
   tile-by-tile contrast ratio lies inside the tiles, not as steps at the seams. Inside a tile there is no seam to
   compare across, so this measure cannot say which volume carries that part.
-- Where the volumes differ most (seam 0-0|0-1, z ~6000-7600), the final's step is +4 to +10 % and the patch solve's
+- Where the volumes differ most (seam 0-0|0-1, z ~6000-7600), the final's step is +3 to +10 % and the patch solve's
   0 to +5 %: the patch solve takes out part of a step in the final there (inferred: the content's share of the
   final's step is not known, only that it is the same in both). Over all seam blocks the patch solve's step is the
   smaller in 59 % (median |patch| - |final| -0.25 points): a slight lean, not a clear difference.
