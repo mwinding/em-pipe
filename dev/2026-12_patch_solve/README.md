@@ -16,6 +16,7 @@ intensity correction does with `--zDistance` (written from its description; no c
 | `scripts/slab_seams.py` | tile-seam steps in a rendered test slab against the final, read from both stored volumes at 32 nm on the same pixels (the seams placed by `tools/seam_steps.py`'s ownership render), and the tile corners for views |
 | `scripts/slab_profiles.py` | step or ramp: per box, the change across a boundary near it (32 slices either side) and far from it (48-95 slices), and the median profile, in a slab and the final (from `tools/zflicker.py` on both) |
 | `scripts/smears.py` | slow brightness and contrast unevenness of a patch-solve volume against the final away from tile overlaps, in resin and tissue: within-slice spread (5 um, and the 5-40 um band), the band along z at fixed places, the local gain of one volume against the other, maps, distance from the field's edge, autocorrelation, and x-z / y-z / x-y views of the difference |
+| `scripts/seam_contrast.py` | the tissue contrast step across each tile seam in a patch-solve volume and in the final, each on its own (log ratio of the SD in strips either side, median along the seam), on control lines inside the tiles, and the two volumes' difference on the same pixels; neuropil and resin |
 
 ## Design
 
@@ -284,6 +285,60 @@ Away from the layout changes (more than 300 slices; 540 planes), final / patch s
   of 27 planes), along z 1.37 against 1.50. The darker resin after 3279 seen in the earlier views is in the
   difference: about 2-3 greys over the whole slice from 3279 to ~6000 (5-6 at ~5700-5900, tissue 1-4), and 4-7 greys
   more over one tile and the four-tile corner at 3579 (views/xy_z3579.png).
+
+## Contrast steps at the tile seams, each volume on its own (6 Dec 2026; qc/resin_lines/patch_solve/half/seam_contrast/)
+
+The smears check found that the tissue contrast of the half volume against the final changes tile by tile, but a
+ratio cannot say which volume carries it. `seam_contrast.py` measures each volume on its own at the tile seams: at
+32 nm (scale 2) every 16 slices (593 planes; planes holding slices of both sides of 3279 or 12529 left out), the seams
+from the ownership render of the final's plan (the render blends cut: no blend zone), strips 0.2-1.6 um either side,
+1 um stretches along the seam; per stretch the SD of the tissue greys on each side, the step c = log(SD second tile /
+SD first tile); per seam and plane the median over the stretches. Control: the same across lines inside each tile,
+3.2 um from the seam and parallel to it. Both volumes are measured on the same pixels, so the tissue content's part of
+c is the same in both and cancels in their difference (patch solve - final: the step of their contrast ratio).
+
+```
+sbatch --array=0-37 --mem=24G dev/2026-12_resin_lines/scripts/tool.sbatch dev/2026-12_patch_solve/scripts/seam_contrast.py \
+    measure --config <final config> --final <final> --patch <half volume> --patch-z0 3151 --boundary 3279 \
+    --boundary 12529 --every 4 --neuropil --out <qc>/resin_lines/patch_solve/half/seam_contrast
+seam_contrast.py summarise --zone-edges 3151,3279,5300,7900,10800,12529,12657 --flagged 5300:7900 \
+    --flagged 10800:12500 --boundary 3279 --boundary 12529 --out <qc>/.../seam_contrast
+```
+
+38 tasks of 16 planes, about 8 s a plane, at most 7 GB. 100 |c| (about %), tissue, over seam-planes (median / p95);
+blocks: the median over the 16 planes of one task (256 slices) per seam:
+
+| Zone (z) | Seam-planes | Final | Patch solve | Control lines, final | Patch - final | Blocks, final / patch | Blocks where the patch solve's step is the smaller |
+|---|---|---|---|---|---|---|---|
+| all | 2379 | 4.5 / 19.1 | 4.3 / 18.9 | 3.5-4.0 / 17-18 | 0.64 / 2.8 | 3.5 / 2.9 | 59 % |
+| 3151-3278 (3x3) | 88 | 4.6 / 13.1 | 4.2 / 12.8 | 4.5-4.8 | 0.49 / 1.3 | 3.7 / 3.2 | 55 % |
+| 3279-5299 | 508 | 4.3 / 17.3 | 4.2 / 16.6 | 4.0-4.8 | 0.77 / 3.0 | 3.7 / 2.9 | 66 % |
+| 5300-7899 | 615 | 4.4 / 21.9 | 4.2 / 24.4 | 3.8-4.4 | 0.96 / 4.2 | 3.4 / 2.1 | 63 % |
+| 7900-10799 | 708 | 4.7 / 17.9 | 4.6 / 17.9 | 3.3-3.4 | 0.50 / 1.9 | 3.6 / 3.4 | 58 % |
+| 10800-12528 | 432 | 4.3 / 23.8 | 4.5 / 23.2 | 3.1-3.6 | 0.48 / 1.8 | 2.3 / 2.6 | 50 % |
+| 12529-12656 | 28 | 5.5 / 12.6 | 4.9 / 13.4 | 2.1-3.6 | 0.78 / 2.1 | 6.8 / 5.2 | 75 % |
+
+- In both volumes the seam steps are hardly larger than on the control lines without a seam: the tissue content sets
+  them (the large excursions, e.g. -40 % at seam 1-0|1-1 near z 6100, are the same in both volumes; that seam has
+  few tissue stretches). Neither volume has contrast steps at the seams that stand out from the content.
+- On the same pixels the two volumes' seam contrast differs by a median 0.64 % (p95 2.8 %), against 0.25 % on the
+  control lines, smoothly along z: up to 3-4 % at seam 0-0|0-1 over z ~6200-7600, about 2 % at 1-0|1-1 over
+  ~6300-7000, +3 % at 0-0|0-1 near 4000 (seam_contrast.png, bottom). The difference is largest in the zone the smears
+  check flagged first (5300-7899: 0.96 / 4.2) but not in the second (10800-12528: 0.48 / 1.8, as 7900-10799). It is
+  far smaller than the smears' within-slice spread of the local gain (6.4 %, 10-19 % in those zones), so most of the
+  tile-by-tile contrast ratio lies inside the tiles, not as steps at the seams. Inside a tile there is no seam to
+  compare across, so this measure cannot say which volume carries that part.
+- Where the volumes differ most (seam 0-0|0-1, z ~6000-7600), the final's step is +4 to +10 % and the patch solve's
+  0 to +5 %: the patch solve takes out part of a step in the final there (inferred: the content's share of the
+  final's step is not known, only that it is the same in both). Over all seam blocks the patch solve's step is the
+  smaller in 59 % (median |patch| - |final| -0.25 points): a slight lean, not a clear difference.
+- Neuropil only (tissue inside the refmask): seams 4.0 / 3.9 (final / patch solve), patch - final 0.89; in
+  5300-7899 4.7 / 3.7, in 10800-12528 3.9 / 4.1 (blocks 1.6 / 2.5).
+- Resin (SD of the resin greys, mostly noise at 32 nm, either side; resin at seams lies at the field's edges): seams
+  3.0 / 3.6 (p95 8.3 / 9.7), control lines about 1 %; the patch solve's step is the smaller in only 29 % of blocks
+  (3279-5299: 15 %, 10800-12528: 11 %). The patch solve may step more in gain where the seams meet the plain resin at
+  the field's edges, in line with the smears there; not checked further (the resin SD at 32 nm is a few greys, so
+  8-bit rounding and clipping near 255 can enter).
 
 ## Unchanged while off (1 Dec 2026)
 
