@@ -33,7 +33,8 @@ A gain changes the SD by its factor and an offset not at all, so c is the change
 Writes DIR/parts/part_KKK.csv (one row per plane, seam, group (seam, control_first, control_second) and class:
 stretches, final, patch, diff). summarise reads all parts and writes DIR/summary.csv (per zone, group, class and
 volume: median and p95 of |c| over seam-planes and over seam-blocks, a block being the median over the planes of one
-task), DIR/blocks.csv and DIR/seam_contrast.png.
+task; per block |patch| - |final| on the same content, its median and the share below 0), DIR/blocks.csv and
+DIR/seam_contrast.png.
 """
 import argparse
 import glob
@@ -325,6 +326,9 @@ def summary_table(df, bl, zones):
                 m, p95, _ = describe(bb[col])
                 r[f"{col}_block_median_abs_pct"] = round(100 * m, 2)
                 r[f"{col}_block_p95_abs_pct"] = round(100 * p95, 2)
+            d_abs = (bb["patch"].abs() - bb["final"].abs()).dropna()     # same content: what the gains add
+            r["block_patch_minus_final_abs_median_pct"] = round(100 * float(d_abs.median()), 2) if len(d_abs) else np.nan
+            r["block_patch_smaller_share"] = round(float((d_abs < 0).mean()), 2) if len(d_abs) else np.nan
             rows.append(r)
     return pd.DataFrame(rows)
 
@@ -339,7 +343,7 @@ def figure(df, bl, boundaries, flagged, path):
     ctl = bl[bl["group"].str.startswith("control") & (bl["class"] == "tissue")]
     seams = sorted(t["seam"].unique(), key=lambda s: -len(t[t["seam"] == s]))
     seams = [s for s in seams if len(t[t["seam"] == s]) >= 3]
-    fig, ax = plt.subplots(3, 1, figsize=(13, 11), sharex=True)
+    fig, ax = plt.subplots(4, 1, figsize=(13, 14), sharex=True)
     styles = ["-", "--", ":", "-."]
     for j, s in enumerate(seams[:4]):
         d = t[t["seam"] == s].sort_values("z")
@@ -360,7 +364,15 @@ def figure(df, bl, boundaries, flagged, path):
     ax[2].set_ylabel("median |step| over seams (%)")
     ax[2].set_ylim(bottom=0)
     ax[2].legend(loc="upper right", fontsize=8, ncol=2, frameon=False)
-    ax[2].set_xlabel("z (final's slices)")
+    for j, s in enumerate(seams[:4]):
+        d = t[t["seam"] == s].sort_values("z")
+        ax[3].plot(d["z"], 100 * d["diff"], styles[j], color="0.25", lw=1.4, label=f"seam {s}")
+    dc = ctl.groupby("task").agg(z=("z", "median"), c=("diff", lambda s: np.median(np.abs(s))))
+    ax[3].plot(dc["z"], 100 * dc["c"], color="#00b894", lw=1.6, label="median |.| on the control lines inside tiles")
+    ax[3].axhline(0, color="0.3", lw=0.8)
+    ax[3].set_ylabel("patch solve - final\n(step of their contrast ratio, %)")
+    ax[3].legend(loc="upper right", fontsize=8, ncol=3, frameon=False)
+    ax[3].set_xlabel("z (final's slices)")
     for a_ in ax:
         for lo, hi in flagged:
             a_.axvspan(lo, hi, color="0.92", zorder=0)
@@ -371,7 +383,8 @@ def figure(df, bl, boundaries, flagged, path):
             a_.spines[sp].set_visible(False)
     fig.suptitle("Tissue contrast step across tile seams, each volume on its own: log(SD second tile / SD first tile) "
                  "x 100,\nstrips 0.2-1.6 um either side, median along the seam and over the planes of each 256-slice "
-                 "block; grey: zones flagged by the smears check", fontsize=10)
+                 "block; grey: zones flagged by the smears check.\nBottom: the same for patch solve - final on the same pixels "
+                 "(the tissue content cancels)", fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
@@ -400,8 +413,9 @@ def summarise(args):
     flagged = [tuple(int(v) for v in f.split(":")) for f in args.flagged]
     figure(df, bl, args.boundary, flagged, out / "seam_contrast.png")
     keep = ["zone", "group", "class", "seam_planes", "final_median_abs_pct", "patch_median_abs_pct",
-            "final_p95_abs_pct", "patch_p95_abs_pct", "diff_median_abs_pct", "final_block_median_abs_pct",
-            "patch_block_median_abs_pct", "final_block_p95_abs_pct", "patch_block_p95_abs_pct"]
+            "final_p95_abs_pct", "patch_p95_abs_pct", "diff_median_abs_pct", "diff_p95_abs_pct",
+            "final_block_median_abs_pct", "patch_block_median_abs_pct", "final_block_p95_abs_pct",
+            "patch_block_p95_abs_pct", "block_patch_minus_final_abs_median_pct", "block_patch_smaller_share"]
     with pd.option_context("display.width", 250, "display.max_columns", 30, "display.max_rows", 500):
         print(tab[keep].to_string(index=False), flush=True)
     print(f"wrote {out}: summary.csv, blocks.csv, seam_contrast.png", flush=True)
