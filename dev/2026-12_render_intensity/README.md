@@ -13,7 +13,9 @@ final volume and the patch solve slabs.
 | `scripts/export_tiles.py` | a slab's tiles as render reads them: decurtained and flat-fielded as em-pipe's render does, 8-bit through one fixed window, full resolution; render tile specs that place them as em-pipe does |
 | `scripts/render_ic.sbatch` | one Slurm job: MongoDB and render-ws inside the job (127.0.0.1, free ports), render's own clients import the tile specs and run the intensity correction, the corrected tile specs written out, both servers stopped |
 | `scripts/import_coefficients.py` | render's per-tile 8 x 8 coefficients as em-pipe patch maps (the patch solve's maps.npz format), for refstats, intensity and render |
-| `scripts/test_render_intensity.py` | the tile spec places a tile as em-pipe does; render's maps carried to em-pipe's values give what render's filter gives |
+| `scripts/slab_tables.py` | the final, the patch solve slab and the render slab side by side at a boundary: near, far48 and far96 steps (slab_profiles.py's measures), the ramp, flicker, seams, neuropil |
+| `scripts/raw_follow.py` | how much of the raw tiles' slice-to-slice and slow level changes each rendered slab keeps |
+| `scripts/test_*.py` | the tile spec places a tile as em-pipe does; render's maps carried to em-pipe's values give what render's filter gives; slab_tables' and raw_follow's measures on synthetic series |
 
 render is GPL-2.0: it is run, never copied or vendored. References are by URL and commit:
 https://github.com/saalfeldlab/render, branch `newsolver`, commit `75c63a18b911da345619e0262d1b5410c97a3ae1`
@@ -103,8 +105,8 @@ otherwise does the same). The older `intensityadjust.IntensityCorrectionClient` 
 
 ## Resources
 
-Each slab was solved as one render job on one node, as one block (`--blockSizeZ 256`). That was a mistake of
-scale: each job took a whole large-memory node for 7-8 hours.
+Each slab was solved as one render job on one node, as one block (`--blockSizeZ 256`). Each job took most of a
+large-memory node for 7-8 hours; that should not be repeated without asking first.
 
 | Solve | Wall time | CPUs allocated | CPU use | Memory requested / used |
 |---|---|---|---|---|
@@ -179,3 +181,133 @@ sbatch ../2026-12_resin_lines/scripts/tool.sbatch scripts/import_coefficients.py
   4-slice trial across 3279 ran end to end in 6 min (a 2 x 2 tile against itself in the next slice: 51-58 s per
   pair, against 0.2-3 s for pairs that overlap in a strip; most likely the allocation of its match arrays, not
   verified).
+- **Solves**: z 3279 7 h 15 min (11,217 tile pairs), z 12529 8 h 30 min (4,850); render's optimizer then took 40 s
+  and 24 s and stopped by its default plateau test after about 500 iterations, at a mean error of 0.0095 and 0.0083
+  of the 0-1 range (about 2 steps of the 8-bit tiles). Gains a p1/p50/p99: 0.928/0.997/1.028 and 0.947/0.990/1.007;
+  offsets b: -0.066/-0.003/0.133 and -0.097/-0.004/0.160.
+- **em-pipe**: neuropil statistics on render's scale from the slab's 6 sampled slices, levels, render (4 tasks, about
+  1 h each) and pyramid, as the patch solve slabs.
+
+## Results (5-6 Dec 2026; qc/resin_lines/render_intensity/)
+
+```
+bash <lab repo>/jobs/35h_render_intensity_measure.sh 3279|12529     # the jobs below, per slab
+tools/zflicker.py (scale 3, 16 x 16 boxes; scale 0, 6 x 6 squares of 512 px; resin 200-254, tissue 60-195), on the
+    final, the patch solve slab and the render slab in one run
+dev/2026-12_patch_solve/scripts/slab_profiles.py, slab_seams.py; dev/2026-12_resin_lines/scripts/neuropil_split.py
+tools/ortho_views.py (x-z, y-z and x-y at the patch solve slabs' places, plain and resin 190-250 stretched)
+scripts/slab_tables.py -> tables_z<b>.md; scripts/raw_follow.py -> raw_follow_z<b>.csv
+```
+
+Median |step| over 64 nm boxes, greys, final -> patch solve slab -> render slab, on the boxes all three have (resin
+56 and 23 boxes, tissue 189 and 197; so the final's and the patch solve's numbers differ a little from
+`dev/2026-12_patch_solve/`'s). near: 32 slices either side; far48: slices 48-95; far96: slices 96-127, the farthest
+a 256-slice slab holds (150-299 lies outside it).
+
+| Boundary | Class | near | far48 | far96 |
+|---|---|---|---|---|
+| 3279 | tissue | 9.4 -> 3.4 -> 14.2 | 8.8 -> 7.5 -> 10.1 | 9.6 -> 8.2 -> 7.8 |
+| 3279 | resin | 7.5 -> 3.5 -> 12.4 | 5.5 -> 5.8 -> 10.2 | 4.7 -> 5.6 -> 13.8 |
+| 12529 | tissue | 5.2 -> 4.0 -> 11.7 | 5.7 -> 5.8 -> 7.4 | 5.8 -> 5.6 -> 10.3 |
+| 12529 | resin | 17.0 -> 4.6 -> 25.0 | 18.5 -> 12.3 -> 7.3 | 19.6 -> 13.9 -> 36.0 |
+
+- **The line at the boundary**: from the last slice before to the first after (scale 0, median over squares, signed
+  by the final's far step): 3279 tissue 9.4 -> -0.3 -> -0.2, resin 8.9 -> -1.0 -> 1.0; 12529 tissue 5.1 -> 1.1 -> 1.1,
+  resin 6.1 -> 1.4 -> -0.6. render removes the one-slice step, as the patch solve does.
+- **Ramp**: the final steps within one 8-slice plane; the patch solve spreads its change over 50-83 slices (10-90 %,
+  scale 3). The render slab has no ramp to measure: its profile across the boundary (`profiles_render_z<b>/`) moves
+  by several greys from plane to plane over the whole slab. render's own correction (its maps: the slice-wide change
+  at the reference value, median over tiles) reaches about 10-20 slices either side: at 3279 +270 raw units 2 slices
+  before, -1,074 at the first slice after, -204 at +8, -135 at +16 (about 23 raw units per grey of the windows). The
+  code reading had predicted a shorter ramp than the patch solve's; that holds for render's correction, but beyond
+  it the slab is dominated by the wander below.
+- **Flicker** (robust SD of the residual from a 9-plane running mean; shared by the plane / per box): single slices
+  (scale 0), tissue 0.061 / 0.244 -> 0.049 / 0.198 -> 0.177 / 0.357 (3279) and 0.074 / 0.324 -> 0.058 / 0.304 ->
+  0.307 / 0.491 (12529); resin shared 0.133 -> 0.145 -> 0.181 and 0.188 -> 0.119 -> 0.287. 8-slice planes (scale 3),
+  tissue shared 0.12 -> 0.17 -> 1.33 and 0.13 -> 0.21 -> 2.35, resin 0.13 -> 0.17 -> 1.22 and 0.24 -> 0.33 -> 1.76:
+  waves over tens of slices, ten times the final's.
+- **The raw levels come through** (`raw_follow.py`; per slice, the slab's tissue level against the raw tiles'
+  median tissue level, each side of the boundary apart): waves of about 10-60 slices: correlation with the raw level
+  final -0.00 / 0.53, patch solve 0.13 / 0.11, render 0.68 / 0.73 (3279 / 12529), render's slope 1.6 / 1.1 greys per
+  100 raw units (keeping the raw level fully would be about 4.3), robust SD 0.39 / 0.32 -> 0.49 / 0.41 -> 1.69 / 1.72
+  greys; slice to slice: render 0.40 / 0.36, the others at most 0.12. The render slabs keep about a quarter to a third
+  of the raw tiles' slow level changes, which the final's joint balance and the patch solve remove.
+- **Seams** (`slab_seams.py`, median / p95 of |step| over seams, greys): 3279 before the change tissue 2.5 / 5.8 ->
+  2.0 / 5.8 -> 2.0 / 6.0, resin 1.0 / 2.5 -> 0.5 / 2.0 -> 1.0 / 2.0; after it tissue 2.2 / 59.1 -> 2.0 / 65.1 ->
+  2.0 / 69.3, resin 2.0 / 7.0 -> 1.0 / 2.0 -> 2.5 / 6.0. 12529 before tissue 1.0 / 30.5 -> 1.2 / 36.5 -> 2.5 / 36.0,
+  resin 0.5 / 1.8 -> 1.0 / 1.5 -> 2.0 / 4.0; after tissue 2.0 / 6.8 -> 2.0 / 9.2 -> 3.0 / 8.8, resin 1.0 / 3.0 ->
+  1.0 / 5.0 -> 2.0 / 5.0 (the measure's resolution is 0.5 greys; the large p95s are a few seams that read 30-70 in
+  every volume, as before). render's seams are about as the final's, slightly worse in 12529's medians.
+- **Neuropil** (`neuropil_split.py`, on the final's pixels; median |step| over boxes, signed median in brackets):
+  3279 neuropil 3.7 (+2.6) -> 3.0 (+1.9) -> 21.3 (+21.3), other tissue 11.9 -> 4.1 -> 12.5, resin 11.6 -> 5.2 ->
+  18.3 (-18.3); 12529 neuropil 4.8 (-0.4) -> 6.6 (+6.6) -> 13.2 (-4.9), other tissue 12.0 -> 5.3 -> 22.4, resin
+  13.6 -> 4.6 -> 19.3. Controls 96 slices away, where nothing changes: final and patch solve at most 1.6, render
+  1.8-15.9 (12529 +96: 11.7-15.9). At 3279 the render slab's tissue brightens and its resin darkens by over 20 greys
+  in large parts of the field (`neuropil_render_z3279/render_maps.png`).
+- **Neuropil standard** (intensity's QC at the slab's 6 sampled slices, on render's scale): 3279 median grey
+  p5/p50/p95 135 / 150 / 158, width 124 / 132 / 140, at the change grey +1.8 and width -10.4; 12529 143 / 150 / 156,
+  width 118 / 130 / 131, at the change +1.2 and +0.3 (the final over the whole run: 149.0-151.2 and 128.4-131.7).
+  At 3279 part of the step is a contrast difference: on render's scale the neuropil's p5-p95 width falls from 3,174
+  raw units (slice 3278) to 2,925 (3279) and 2,549 (3343); render's gains stay near 1, and the windows, joined
+  across the change, pass that on. The final's windows, which restart at each segment, would take out its
+  whole-field part (not rendered).
+- **By eye** (x-z at full resolution at two of the places, plain and resin 190-250 stretched): at 3279 (y 20276) a
+  faint line remains at the boundary in the render slab; at 12529 (y 2784) the render slab shows horizontal bands
+  every few slices through the whole slab, plain in resin, a step at the boundary and another about 80-90
+  slices later; the final shows its one sharp step and the patch solve its soft gradient.
+
+**Result.** render's own intensity correction, unmodified with its defaults and slices tied (`--zDistance 1`),
+removes the one-slice line at the layout change but leaves the step 16 or more slices away as large as the final's
+or larger, and adds brightness waves along z of 1-2 greys (8-slice planes) that the final and the patch solve do
+not have. On these two slabs it is worse than the final volume on the near and far steps (except resin at 12529's
+far48), on flicker and in the neuropil, and it does not hold the neuropil standard as well.
+
+Why, most likely (not verified):
+- render pulls every cell's map 1 % towards no change at every update (`--lambda2` 0.01, besides 1 % towards a
+  translation), so a correction carries only some 10-20 slices along z; 35h's raw tile levels move from slice to
+  slice and in waves (robust SD of the waves 65-300 raw units, 3-13 greys, in these slabs), and render keeps a
+  quarter to a third of them. em-pipe's joint balance and the patch solve tie the slices more strongly than they
+  pull towards the raw levels.
+- render's optimizer stops by its default plateau test (the error falling by less than 0.0001 of the 0-1 range per
+  iteration) after about 500 iterations; an iterative relaxation along 256 slices converges slowest for slow
+  changes, so the solution may not be converged.
+- render weighs every pair of cells the same (two matches each, whatever the number of pixel pairs), within a slice
+  and across slices alike.
+
+What could be tried next, each the user's decision and each needing large-memory nodes (ask first): render with a
+longer solve (`--maxPlateauWidth`, `--maxIterations`) or a weaker pull (`--lambda2`); `--crossLayerRenderScale 0.05`
+to cut the matcher's memory about fourfold; the render slabs with the windows restarting at each segment
+(`patchsolve.join_windows: false`), as the final's do (two more slab renders, ordinary nodes).
+
+## Not render as-is (every deviation)
+
+- **Input**: em-pipe's decurtained, flat-fielded tiles through one fixed linear 8-bit window (render reads 8-bit;
+  Janelia's own conversion of FIB-SEM data to 8-bit was not looked up). Tile transforms are em-pipe's.
+- **Server**: the published render-ws-with-mongodb image (built 4 Dec 2026 from `newsolver`, not rebuilt at
+  75c63a18; that it is that commit is not verified), run with Apptainer instead of Docker, MongoDB and Jetty started
+  directly (the image's start script edits /etc/mongod.conf, which a read-only image does not allow) on 127.0.0.1 and
+  free ports; render-ws's database address set in its render-db.properties.
+- **Clients**: built from source at 75c63a18 (no published client image was found), run in the server image's JDK.
+- **Solve range**: each 256-slice slab as one block, not a whole stack in overlapping z blocks.
+- **Applying the result**: em-pipe imports render's coefficients (exact, the maps are affine) and renders with them,
+  on the float values, not on render's 8-bit output; render's cell centres (integer division) differ from em-pipe's
+  by up to 7 px; then em-pipe's neuropil windows (over the slab, joined across the change), blending, canvas and
+  pyramid. render's own renderer was not used.
+
+## Unchanged while off
+
+No em-pipe pipeline code was changed: the importer writes the patch solve's maps format, read only by configs with
+`patchsolve.enabled` (the two slab configs). `../2026-12_patch_solve/scripts/digest_check.py --unset
+render.voxel_size_nm --recorded-name` on the six final configs (35h, 37i, A1001; plain and CLAHE): every render
+plan digest is the one in the volume's render.json (job of 5 Dec 2026).
+
+## Outputs
+
+- Volumes (final canvas, 5 scales, about 138 GB each): `<prefix>35h_test_render_z3279_8nm.ome.zarr` and
+  `..._z12529_8nm.ome.zarr` in the 35h output folder (named in the slab configs); link files `qc/resin_lines/render_intensity/view_slab_z<b>.txt`
+  (`tools/view_link.py --offset`, port 8000: final, patch solve, render, each also with resin 190-250).
+- render's results: `work/render_ic/z<b>/` (tile specs, resolved tile specs of both stacks with the coefficients,
+  export.json, solve_z<b>.json, the servers' logs); the imported maps `work/patchsolve/render_z<b>/` (maps.npz,
+  solve.json, maps.png); statistics and levels `work/refstats|intensity/render_z<b>/`.
+- The exported 8-bit tiles, `work/render_ic/z<b>/tiles/` (167 + 150 GB) and a 4-slice trial (2.6 GB), are only
+  needed to run render again.
